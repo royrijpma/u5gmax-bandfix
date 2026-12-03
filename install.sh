@@ -347,7 +347,7 @@ msg "Installing band-fix.sh..."
 SCRIPT_DEST="$DATA_DIR/band-fix.sh"
 INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd 2>/dev/null)" || INSTALLER_DIR=""
 if [ -f "$INSTALLER_DIR/band-fix.sh" ]; then
-    cp "$INSTALLER_DIR/band-fix.sh" "$SCRIPT_DEST"
+    [ "$INSTALLER_DIR/band-fix.sh" -ef "$SCRIPT_DEST" ] || cp "$INSTALLER_DIR/band-fix.sh" "$SCRIPT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$SCRIPT_SRC" -o "$SCRIPT_DEST" || die "Download of band-fix.sh failed"
 elif command -v wget >/dev/null 2>&1; then
@@ -377,7 +377,7 @@ msg "Installing u5gmax-bandfix command..."
 CLI_DEST="/usr/local/sbin/u5gmax-bandfix"
 CLI_SRC="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/u5gmax-bandfix.sh"
 if [ -f "$INSTALLER_DIR/u5gmax-bandfix.sh" ]; then
-    cp "$INSTALLER_DIR/u5gmax-bandfix.sh" "$CLI_DEST"
+    [ "$INSTALLER_DIR/u5gmax-bandfix.sh" -ef "$CLI_DEST" ] || cp "$INSTALLER_DIR/u5gmax-bandfix.sh" "$CLI_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$CLI_SRC" -o "$CLI_DEST" || warn "Could not download u5gmax-bandfix.sh"
 fi
@@ -388,7 +388,7 @@ msg "Installing on-boot.sh..."
 ON_BOOT_DEST="$DATA_DIR/on-boot.sh"
 ON_BOOT_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/on-boot.sh"
 if [ -f "$INSTALLER_DIR/on-boot.sh" ]; then
-    cp "$INSTALLER_DIR/on-boot.sh" "$ON_BOOT_DEST"
+    [ "$INSTALLER_DIR/on-boot.sh" -ef "$ON_BOOT_DEST" ] || cp "$INSTALLER_DIR/on-boot.sh" "$ON_BOOT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$ON_BOOT_SRC_URL" -o "$ON_BOOT_DEST" || warn "Could not download on-boot.sh"
 fi
@@ -399,7 +399,7 @@ msg "Installing uninstall.sh..."
 UNINSTALL_DEST="$DATA_DIR/uninstall.sh"
 UNINSTALL_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/uninstall.sh"
 if [ -f "$INSTALLER_DIR/uninstall.sh" ]; then
-    cp "$INSTALLER_DIR/uninstall.sh" "$UNINSTALL_DEST"
+    [ "$INSTALLER_DIR/uninstall.sh" -ef "$UNINSTALL_DEST" ] || cp "$INSTALLER_DIR/uninstall.sh" "$UNINSTALL_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$UNINSTALL_SRC_URL" -o "$UNINSTALL_DEST" || warn "Could not download uninstall.sh"
 fi
@@ -410,7 +410,7 @@ msg "Installing reboot-modem.sh..."
 REBOOT_DEST="$DATA_DIR/reboot-modem.sh"
 REBOOT_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/reboot-modem.sh"
 if [ -f "$INSTALLER_DIR/reboot-modem.sh" ]; then
-    cp "$INSTALLER_DIR/reboot-modem.sh" "$REBOOT_DEST"
+    [ "$INSTALLER_DIR/reboot-modem.sh" -ef "$REBOOT_DEST" ] || cp "$INSTALLER_DIR/reboot-modem.sh" "$REBOOT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$REBOOT_SRC_URL" -o "$REBOOT_DEST" || warn "Could not download reboot-modem.sh"
 fi
