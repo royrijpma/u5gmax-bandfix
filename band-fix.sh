@@ -469,7 +469,9 @@ RAT_MODE=$(strip_nonprintable "$RAT_MODE")
 if [ "$RAT_MODE" = "WCDMA" ]; then
     log "WARNING: WCDMA detected — modem stuck on 3G, forcing reregistration to 4G/5G"
     RESULT=$(_wwan_cmd "{\"method\":\"set-radio-pref\",\"params\":{\"iccid\":\"$ICCID\",\"mode\":\"5gnr,lte\"}}") || true
-    if echo "$RESULT" | grep -q '"result":[[:space:]]*{}'; then
+    # fw 8.x ubus pretty-prints an empty result as a multi-line object — grep
+    # for the literal "{}" cannot work; compare parsed JSON instead
+    if printf '%s' "$RESULT" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("result") == {} else 1)' 2>/dev/null; then
         log "SUCCESS: RAT mode reconfiguration triggered"
     else
         log "WARNING: RAT mode reconfiguration attempted but unexpected response: $(_json_compact "$RESULT")"
@@ -554,7 +556,9 @@ PAYLOAD=$(printf \
 
 RESULT=$(_wwan_cmd "$PAYLOAD") || die "set-radio-pref command failed"
 
-if echo "$RESULT" | grep -q '"result":[[:space:]]*{}'; then
+# ubus success for a set is an empty result object, pretty-printed multi-line
+# on fw 8.x ("result": {\n}) — compare parsed JSON, not a literal string
+if printf '%s' "$RESULT" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("result") == {} else 1)' 2>/dev/null; then
     log "SUCCESS: Band configuration applied"
 else
     die "Unexpected response from set-radio-pref: $(_json_compact "$RESULT")"
