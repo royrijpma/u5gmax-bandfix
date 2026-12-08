@@ -1,0 +1,138 @@
+{
+  "_comment": "Fake U5G-Max state for the SBC simulator. All identifiers and addresses are made up (TEST-NET / CGNAT ranges).",
+  "device": {
+    "inform-model": "U5GMAX",
+    "display-model": "U5G-Max",
+    "firmware": "8.0.4.19980"
+  },
+  "hardware": {
+    "lte_bands": "1,2,3,4,5,7,8,12,13,14,17,18,19,20,25,26,28,29,30,32,34,38,39,40,41,42,43,46,48,66,71",
+    "nr5g_bands": "1,2,3,5,7,8,12,13,14,18,20,25,26,28,29,30,38,40,41,48,66,70,71,75,76,77,78,79"
+  },
+  "network": {
+    "_comment": "Cells the fake radio can 'see'. Used to rebuild ca-lte/ca-nr after set-radio-pref.",
+    "lte-cells": [
+      {"band": 3, "dl-bw-mhz": 20.0, "ul-bw-mhz": 20.0, "dl-earfcn": 1800},
+      {"band": 3, "dl-bw-mhz": 10.0, "ul-bw-mhz": 0.0, "dl-earfcn": 1656},
+      {"band": 1, "dl-bw-mhz": 15.0, "ul-bw-mhz": 15.0, "dl-earfcn": 300},
+      {"band": 7, "dl-bw-mhz": 20.0, "ul-bw-mhz": 20.0, "dl-earfcn": 3100},
+      {"band": 20, "dl-bw-mhz": 10.0, "ul-bw-mhz": 10.0, "dl-earfcn": 6300},
+      {"band": 28, "dl-bw-mhz": 10.0, "ul-bw-mhz": 10.0, "dl-earfcn": 9410},
+      {"band": 32, "dl-bw-mhz": 15.0, "ul-bw-mhz": 0.0, "dl-earfcn": 10090}
+    ],
+    "nr-cells": [
+      {"band": 78, "dl-bw-mhz": 100.0, "ul-bw-mhz": 100.0, "dl-arfcn": 640000, "ul-arfcn": 640000},
+      {"band": 1, "dl-bw-mhz": 20.0, "ul-bw-mhz": null, "dl-arfcn": 428000, "ul-arfcn": 0},
+      {"band": 28, "dl-bw-mhz": 10.0, "ul-bw-mhz": 10.0, "dl-arfcn": 152600, "ul-arfcn": 141600}
+    ]
+  },
+  "sim-state": {
+    "card-present": true,
+    "card-data-full": true,
+    "card-data-basic": true,
+    "active": true,
+    "slot": 1,
+    "esim": false,
+    "operation-in-progress": false,
+    "initial-slot-card-read-done": true,
+    "iccid": "8931000000000000001",
+    "incompatible": false,
+    "mcc": 204,
+    "mnc": 16,
+    "sim-ui-att": false,
+    "sim-different": false,
+    "spn": "Odido",
+    "gid1": "ff",
+    "pin-lock": false,
+    "pin-verified": true,
+    "pin-blocked": false,
+    "pin1-retries": 3,
+    "puk1-retries": 10,
+    "has-carrier": true,
+    "has-data-plan": true
+  },
+  "radio-pref": {
+    "iccid": "8931000000000000001",
+    "net_sel_pref": "automatic",
+    "mode": "5gnr,lte",
+    "lte_band": "1,3,7,32,38",
+    "nr5g_sa_band": "1,3,7,38,78",
+    "nr5g_nsa_band": "1,3,7,38,78"
+  },
+  "radio-status": {
+    "current-slot": 1,
+    "registration-state": 1,
+    "hplmn-denied": false,
+    "hplmn-serving": true,
+    "rat-mode-active": "5G",
+    "rssi": -71,
+    "rsrq": -11,
+    "rsrp": -108,
+    "snr": 10.0,
+    "rx-channel": 1800,
+    "tx-channel": 19800,
+    "signal-bars": 3,
+    "signal": "Good signal strength (3)",
+    "signal-percent": 35,
+    "has-coverage": true,
+    "cell-id": 1000001,
+    "pci": 101,
+    "max-bitrate-ul": 105000000,
+    "max-bitrate-dl": 225000000,
+    "max-bitrate-ul-nr": 560000000,
+    "max-bitrate-dl-nr": 960000000,
+    "channel": 1800,
+    "band-class": "n78",
+    "registered-spn": "Odido",
+    "roaming": false,
+    "mcc": 204,
+    "mnc": 16,
+    "mcc-cc2": "NL",
+    "mode": "5G",
+    "rat-5g-uw": false,
+    "5g-sa-mode": false,
+    "rsrp-nr": -107,
+    "rsrq-nr": -11,
+    "snr-nr": 9.5,
+    "is-verizon": false,
+    "ca-lte": [
+      {"primary": true, "band": 3, "dl-bw-mhz": 20.0, "ul-bw-mhz": 20.0, "dl-earfcn": 1800},
+      {"primary": false, "band": 3, "dl-bw-mhz": 10.0, "ul-bw-mhz": 0.0, "dl-earfcn": 1656}
+    ],
+    "ca-nr": [
+      {"primary": true, "band": 78, "dl-bw-mhz": 100.0, "ul-bw-mhz": 100.0, "dl-arfcn": 640000, "ul-arfcn": 640000},
+      {"primary": false, "band": 1, "dl-bw-mhz": 20.0, "ul-bw-mhz": null, "dl-arfcn": 428000, "ul-arfcn": 0}
+    ]
+  },
+  "state": {"state": "ready", "slot-init-state": "slot-init-done"},
+  "modem-state": {"available": true},
+  "sim-config": {"primary-slot-id": 1, "active-slot-id": 0},
+  "ip-settings": {
+    "ipv4-address": "100.64.23.45",
+    "ipv4-netmask": "255.255.255.252",
+    "ipv4-gateway": "100.64.23.46",
+    "ipv4-primary-dns": "192.0.2.53",
+    "ipv4-secondary-dns": "192.0.2.54",
+    "mtu": 1500
+  },
+  "ipv6-settings": {
+    "ipv6-address": "2001:db8:100::2",
+    "ipv6-ui-address": "2001:db8:100:1::1",
+    "ipv6-ui-prefix": 64,
+    "ipv6-primary-dns": "2001:db8::53",
+    "ipv6-secondary-dns": "2001:db8::54",
+    "mtu": 1500
+  },
+  "connmon-status": {
+    "state": "monitoring",
+    "ipv4-overall": "success",
+    "ipv4-dns": "success",
+    "ipv4-http": "success",
+    "ipv4-dns-latency-ms": 32,
+    "ipv6-overall": "failure",
+    "ipv6-dns": "failure",
+    "ipv6-http": "failure",
+    "ipv6-dns-latency-ms": -1
+  },
+  "rereg-until": 0
+}

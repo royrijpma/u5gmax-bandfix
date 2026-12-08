@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+# uiwwand-ctl (fake): mimics the U5G-Max uiwwand-ctl JSON interface for the SBC simulator.
+#
+# Protocol: one JSON request per stdin line, e.g. {"method":"get-radio-pref","params":{"iccid":"..."}},
+# one compact JSON response line per request on stdout, exit code 0 (also on errors, like the real
+# tool appears to). A method name may also be given as argv[1] instead of stdin.
+# Unknown method / bad request -> {"error":-1}.
+#
+# State lives in a JSON file (U5G_SIM_STATE, default /var/lib/u5g-sim/state.json). When it does not
+# exist it is created from the fixture (U5G_SIM_FIXTURE, default ./fixtures/state.json next to this script).
+#
+# Environment:
+#   U5G_SIM_STATE     state file path
+#   U5G_SIM_FIXTURE   fixture used to seed the state file
+#   SIM_REREG_DELAY   seconds the radio is "re-registering" after set-radio-pref / network-reattach (default 0)
+#   SIM_EMPTY=1       print nothing at all (mimics a modem that is still initializing)
+#   U5G_SIM_UPLINK_IF if set, get-ip-settings reports this interface's IPv4 address/netmask/gateway/MTU
+#
+# Requires python3 (on OpenWrt: python3-light is enough: json, fcntl, os, subprocess).
+# --service connmon switches to the uiconnmon-ctl personality (used by the uiconnmon-ctl wrapper).
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE = os.environ.get("U5G_SIM_STATE", "/var/lib/u5g-sim/state.json")
+FIXTURE = os.environ.get("U5G_SIM_FIXTURE", os.path.join(HERE, "fixtures", "state.json"))
+
+ERROR = {"error": -1}
+VALID_MODE_TOKENS = {"5gnr", "lte", "wcdma"}
+BAND_KEYS = ("lte_band", "nr5g_sa_band", "nr5g_nsa_band")
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def parse_bands(s):
+    return [int(b) for b in str(s).split(",") if b.strip().isdigit()]
+
+
+def bands_str(lst):
+    return ",".join(str(b) for b in lst)
+
+
+def dump(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class State:
+    """State file with an exclusive lock held for the duration of a request."""
+
+    def __enter__(self):
+        d = os.path.dirname(STATE)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        self.lockf = open(STATE + ".lock", "a")
+        fcntl.flock(self.lockf, fcntl.LOCK_EX)
+        if not os.path.exists(STATE):
+            shutil.copyfile(FIXTURE, STATE)
+        with open(STATE) as f:
+            self.data = json.load(f)
+        self.dirty = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.dirty and exc[0] is None:
+            dump(STATE, self.data)
+        fcntl.flock(self.lockf, fcntl.LOCK_UN)
+        self.lockf.close()
+        return False
+
+
+# ---------------------------------------------------------------- radio model
+
+def pick(cells, allowed, prefer_band=None, limit=2):
+    """Cells whose band is allowed; prefer the previous primary band, then wider carriers."""
+    c = [dict(x) for x in cells if x.get("band") in allowed]
+    c.sort(key=lambda x: (x["band"] != prefer_band, -(x.get("dl-bw-mhz") or 0)))
+    c = c[:limit]
+    for i, x in enumerate(c):
+        x = {"primary": i == 0, **x}
+        c[i] = x
+    return c
+
+
+def rebuild_radio(st):
+    """Recompute ca-lte/ca-nr and the derived fields from radio-pref + visible cells.
+    The field formats for LTE-only/SA/no-coverage are guesses (only the NSA case was captured)."""
+    pref = st["radio-pref"]
+    rs = st["radio-status"]
+    net = st.get("network", {})
+    modes = set(pref.get("mode", "").split(","))
+    lte_ok = set(parse_bands(pref.get("lte_band", ""))) if "lte" in modes else set()
+    nsa_ok = set(parse_bands(pref.get("nr5g_nsa_band", ""))) if "5gnr" in modes else set()
+    sa_ok = set(parse_bands(pref.get("nr5g_sa_band", ""))) if "5gnr" in modes else set()
+
+    prev_lte = (rs.get("ca-lte") or [{}])[0].get("band")
+    prev_nr = (rs.get("ca-nr") or [{}])[0].get("band")
+    ca_lte = pick(net.get("lte-cells", []), lte_ok, prev_lte)
+    sa = False
+    if ca_lte:
+        ca_nr = pick(net.get("nr-cells", []), nsa_ok, prev_nr)
+    else:
+        ca_nr = pick(net.get("nr-cells", []), sa_ok, prev_nr)
+        sa = bool(ca_nr)
+
+    rs["ca-lte"], rs["ca-nr"], rs["5g-sa-mode"] = ca_lte, ca_nr, sa
+    if ca_lte or ca_nr:
+        rat = "5G" if ca_nr else "LTE"
+        rs.update({"registration-state": 1, "has-coverage": True, "rat-mode-active": rat, "mode": rat,
+                   "signal-bars": 3, "signal": "Good signal strength (3)", "signal-percent": 35})
+        if ca_lte:
+            rs["channel"] = rs["rx-channel"] = ca_lte[0]["dl-earfcn"]
+            rs["tx-channel"] = ca_lte[0]["dl-earfcn"] + 18000
+        else:
+            rs["channel"] = rs["rx-channel"] = ca_nr[0]["dl-arfcn"]
+            rs["tx-channel"] = ca_nr[0]["ul-arfcn"]
+        rs["band-class"] = ("n%d" % ca_nr[0]["band"]) if ca_nr else ("b%d" % ca_lte[0]["band"])
+    else:
+        no_service(rs)
+
+
+def no_service(rs):
+    rs.update({"registration-state": 2, "has-coverage": False, "rat-mode-active": "NONE", "mode": "NONE",
+               "signal-bars": 0, "signal": "No signal (0)", "signal-percent": 0,
+               "ca-lte": [], "ca-nr": [], "band-class": ""})
+
+
+def start_rereg(st):
+    try:
+        delay = float(os.environ.get("SIM_REREG_DELAY", "0") or 0)
+    except ValueError:
+        delay = 0
+    if delay > 0:
+        st["rereg-until"] = time.time() + delay
+    else:
+        st["rereg-until"] = 0
+        rebuild_radio(st)
+
+
+def radio_status(s):
+    st = s.data
+    until = st.get("rereg-until", 0) or 0
+    if until:
+        if time.time() < until:
+            rs = dict(st["radio-status"])
+            no_service(rs)
+            return rs
+        st["rereg-until"] = 0
+        rebuild_radio(st)
+        s.dirty = True
+    return st["radio-status"]
+
+
+# ---------------------------------------------------------------- methods
+
+def iccid_ok(st, params):
+    return isinstance(params, dict) and params.get("iccid") == st["sim-state"].get("iccid")
+
+
+def set_radio_pref(s, params):
+    st = s.data
+    if not iccid_ok(st, params):
+        return ERROR
+    pref = dict(st["radio-pref"])
+    if "mode" in params:
+        tokens = [t for t in str(params["mode"]).split(",") if t]
+        if not tokens or not set(tokens) <= VALID_MODE_TOKENS:
+            return ERROR
+        pref["mode"] = ",".join(tokens)
+    hw_lte = set(parse_bands(st["hardware"]["lte_bands"]))
+    hw_nr = set(parse_bands(st["hardware"]["nr5g_bands"]))
+    for key in BAND_KEYS:
+        if key not in params:
+            continue
+        raw = str(params[key])
+        if any(not b.strip().isdigit() for b in raw.split(",")):
+            return ERROR
+        bands = parse_bands(raw)
+        if not bands or not set(bands) <= (hw_lte if key == "lte_band" else hw_nr):
+            return ERROR  # guess: real modem behaviour for unsupported bands is unknown
+        pref[key] = bands_str(dict.fromkeys(bands))  # dedupe, keep the caller's order
+    st["radio-pref"] = pref
+    start_rereg(st)
+    s.dirty = True
+    # band-fix.sh treats '"result":{}' as success; this is the only format we know works.
+    return {"result": {}}
+
+
+def ip_settings(st):
+    res = dict(st["ip-settings"])
+    ifname = os.environ.get("U5G_SIM_UPLINK_IF")
+    if not ifname:
+        return res
+    try:
+        addr = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", ifname],
+                              capture_output=True, text=True, timeout=5).stdout.split()
+        cidr = addr[addr.index("inet") + 1]
+        ip, plen = cidr.split("/")
+        plen = int(plen)
+        mask = (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF if plen else 0
+        res["ipv4-address"] = ip
+        res["ipv4-netmask"] = ".".join(str((mask >> s) & 255) for s in (24, 16, 8, 0))
+        route = subprocess.run(["ip", "-4", "route", "show", "default", "dev", ifname],
+                               capture_output=True, text=True, timeout=5).stdout.split()
+        if "via" in route:
+            res["ipv4-gateway"] = route[route.index("via") + 1]
+        with open("/sys/class/net/%s/mtu" % ifname) as f:
+            res["mtu"] = int(f.read().strip())
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return res
+
+
+def handle_wwan(s, method, params):
+    st = s.data
+    if method == "get-sim-state":
+        return {"result": st["sim-state"]}
+    if method == "get-radio-status":
+        return {"result": radio_status(s)}
+    if method == "get-radio-pref":
+        return {"result": st["radio-pref"]} if iccid_ok(st, params) else ERROR
+    if method == "set-radio-pref":
+        return set_radio_pref(s, params)
+    if method == "get-state":
+        return {"result": st["state"]}
+    if method == "get-modem-state":
+        return {"result": st["modem-state"]}
+    if method == "get-sim-config":
+        return {"result": st["sim-config"]}
+    if method == "get-ip-settings":
+        return {"result": ip_settings(st)}
+    if method == "get-ipv6-settings":
+        return {"result": st["ipv6-settings"]}
+    if method == "network-reattach":
+        start_rereg(st)
+        s.dirty = True
+        return {"result": {}}
+    return ERROR
+
+
+def handle_connmon(s, method, params):
+    if method == "get-status":
+        return {"result": s.data["connmon-status"]}
+    return ERROR
+
+
+def handle(service, line):
+    try:
+        req = json.loads(line)
+        method = req.get("method")
+        params = req.get("params", {})
+    except (ValueError, AttributeError):
+        return ERROR
+    if not isinstance(method, str):
+        return ERROR
+    with State() as s:
+        if service == "connmon":
+            return handle_connmon(s, method, params)
+        return handle_wwan(s, method, params)
+
+
+def main(argv):
+    service = "wwan"
+    args = argv[1:]
+    if args[:1] == ["--service"] and len(args) >= 2:
+        service, args = args[1], args[2:]
+    if os.environ.get("SIM_EMPTY") == "1":
+        return 0
+    if args:
+        out(handle(service, json.dumps({"method": args[0]})))
+        return 0
+    for line in sys.stdin:
+        if line.strip():
+            out(handle(service, line))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

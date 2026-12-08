@@ -1,0 +1,6 @@
+#!/bin/sh
+# uiconnmon-ctl (fake): connectivity-monitor status for the SBC simulator.
+# Usage: uiconnmon-ctl get-status   or   echo '{"method":"get-status"}' | uiconnmon-ctl
+# Shares state and code with the fake uiwwand-ctl in the same directory.
+here=$(dirname "$0")
+exec python3 "$here/uiwwand-ctl" --service connmon "$@"
