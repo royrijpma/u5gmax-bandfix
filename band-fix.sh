@@ -45,7 +45,7 @@ validate_ip() {
     local ip="$1"
     ip=$(strip_nonprintable "$ip")
     if ! printf '%s' "$ip" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
-        die "Invalid IP address from MongoDB: '$ip' — possible injection attempt"
+        die "Invalid modem IP address: '$ip' — possible injection attempt"
     fi
 }
 
@@ -56,26 +56,21 @@ validate_ssh_user() {
     fi
 }
 
-# --- Helper: run mongo with guaranteed termination via background+SIGKILL ---
-# `timeout` and SSH ConnectTimeout do not work in UCG Fiber cron: the cron
-# environment does not propagate signals to child processes reliably.
-# Background process + explicit kill -9 works in all environments.
-_query_mongo_ip() {
-    local _out="$TMP_DIR/mongo_ip.txt"
-    local _rc=0
-    : > "$_out"
-    mongo --quiet localhost:27117/ace \
-        --eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")' \
-        < /dev/null > "$_out" 2>/dev/null &
-    local _pid=$!
-    ( sleep 30 && kill -9 "$_pid" 2>/dev/null ) &
-    local _kpid=$!
-    { wait "$_pid" 2>/dev/null; } || _rc=$?
-    kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true
-    tr -d '\r\n' < "$_out"
-    rm -f "$_out"
-    return $_rc
-}
+# --- Shared database helper: MongoDB (older UniFi) or PostgreSQL (newer UniFi), see u5gmax-db.sh ---
+# All lookups run with background+SIGKILL inside the helper: `timeout` and SSH ConnectTimeout do not work
+# in UCG Fiber cron (signals are not propagated to child processes reliably).
+# When the helper is missing (old install updated by an old CLI), every lookup reports "unavailable" and we
+# fall back to last_ip.txt and the SSH_USER/SSH_PASS cached in config.
+if [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
+    # shellcheck source=u5gmax-db.sh
+    . "$DATA_DIR/u5gmax-db.sh"
+else
+    db_get_modem_ip()      { DB_ERROR="u5gmax-db.sh missing in $DATA_DIR (run 'u5gmax-bandfix update')"; DB_BACKEND_USED=none; return 2; }
+    db_get_ssh_creds()     { db_get_modem_ip; }
+    neigh_find_modem_ip()  { DB_ERROR="u5gmax-db.sh missing"; return 2; }
+    neigh_remember_modem() { return 0; }
+    DB_RESULT=""; DB_ERROR=""; DB_BACKEND_USED=""; DB_SSH_USER=""; DB_SSH_PASS=""; NEIGH_METHOD=""
+fi
 
 # --- Helper: run SSH with guaranteed termination via background+SIGKILL (20s max) ---
 # Usage: _ssh_bg <outfile> [ssh args...] (stdin from caller via redirect)
@@ -103,7 +98,7 @@ _ssh_bg() {
 # --- Helper: update known_hosts when IP changes ---
 # ssh-keyscan uses SIGALRM internally for its -T timeout, which does not
 # fire reliably in the UCG Fiber cron container namespace — wrap it in the
-# same background+SIGKILL pattern used for mongo and ssh.
+# same background+SIGKILL pattern used for the database queries and ssh.
 _update_known_hosts() {
     local _old="$1" _new="$2" _rc=0
     log "IP changed ($_old → $_new) — updating known_hosts..."
@@ -127,20 +122,15 @@ _update_known_hosts() {
 
 # --- Helper: follow credential changes in UniFi (the device SSH user/password can be rotated) ---
 # The config caches SSH_USER/SSH_PASS from install time. When UniFi changes them (new adoption, firmware, rotation) the cached pair
-# is stale and every key reinstall fails ("ssh-copy-id failed rc=5") although the modem is online. Re-read them from MongoDB and,
-# when they differ, rewrite the config (values single-quoted, so any password survives `. config`).
+# is stale and every key reinstall fails ("ssh-copy-id failed rc=5") although the modem is online. Re-read them from the UniFi
+# database and, when they differ, rewrite the config (values single-quoted, so any password survives `. config`).
 _refresh_credentials() {
     local _u _p _cu _cp
-    _u=$(timeout 30 mongo --quiet localhost:27117/ace --eval 'var s=db.setting.findOne({key:"mgmt"}); print(s ? s.x_ssh_username : "null")' < /dev/null 2>/dev/null | tr -d '\r\n') || true
-    _p=$(timeout 30 mongo --quiet localhost:27117/ace --eval 'var s=db.setting.findOne({key:"mgmt"}); print(s ? s.x_ssh_password : "null")' < /dev/null 2>/dev/null | tr -d '\r\n') || true
-    if [ -z "$_u" ] || [ "$_u" = "null" ] || [ -z "$_p" ] || [ "$_p" = "null" ]; then
-        log "Could not read the current SSH credentials from UniFi — keeping the cached ones"
+    if ! db_get_ssh_creds; then
+        log "Could not read the current SSH credentials from UniFi ($DB_ERROR) — keeping the cached ones"
         return 0
     fi
-    if ! printf '%s' "$_u" | grep -qE '^[a-zA-Z0-9_-]{1,32}$'; then
-        log "UniFi reports an SSH user with unexpected characters — keeping the cached credentials"
-        return 0
-    fi
+    _u="$DB_SSH_USER"; _p="$DB_SSH_PASS"; DB_SSH_PASS=""
     _cu="$SSH_USER"; _cp=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_PASS:-}")
     [ "$_u" = "$_cu" ] && [ "$_p" = "$_cp" ] && return 0
     log "UniFi's SSH credentials changed (user: $_cu -> $_u${_p:+, password updated}) — updating the config"
@@ -154,7 +144,7 @@ _refresh_credentials() {
 
 # --- Helper: reinstall SSH key using controller credentials (self-heal after modem reboot) ---
 # Modem tmpfs is wiped on reboot: authorized_keys + host keys are lost.
-# This reads the controller SSH password from MongoDB, rescans the host key,
+# This reads the controller SSH password (config cache, else UniFi database), rescans the host key,
 # and runs ssh-copy-id — same as install.sh does on first install.
 _reinstall_key() {
     local _ip="$1" _rc=0
@@ -165,36 +155,27 @@ _reinstall_key() {
         return 1
     fi
 
-    # Try cached password from config first (written by install.sh, no MongoDB needed)
+    # Try cached password from config first (written by install.sh, no database needed)
     local _pass=""
     if [ -f "$CONFIG" ]; then
         _pass=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_PASS:-}")
     fi
 
-    # Fall back to MongoDB if cache is missing or empty
+    # Fall back to the UniFi database if the cache is missing or empty
     if [ -z "$_pass" ] || [ "$_pass" = "null" ]; then
-        log "No cached SSH password in config — querying MongoDB..."
-        local _pw_out="$TMP_DIR/reinstall_pw.txt"
-        local _attempt _mpid _mkpid
+        log "No cached SSH password in config — asking the UniFi database..."
+        local _attempt _drc
         for _attempt in 1 2; do
-            : > "$_pw_out"
-            mongo --quiet localhost:27117/ace \
-                --eval 'var d=db.setting.findOne({key:"mgmt"}); print(d ? d.x_ssh_password : "null")' \
-                < /dev/null > "$_pw_out" 2>/dev/null &
-            _mpid=$!
-            ( sleep 30 && kill -9 "$_mpid" 2>/dev/null ) &
-            _mkpid=$!
-            { wait "$_mpid" 2>/dev/null; } || true
-            kill "$_mkpid" 2>/dev/null; wait "$_mkpid" 2>/dev/null || true
-            _pass=$(tr -d '\r\n' < "$_pw_out")
-            rm -f "$_pw_out"
-            [ -n "$_pass" ] && [ "$_pass" != "null" ] && break
-            [ "$_attempt" -eq 1 ] && log "MongoDB password query returned empty — retrying in 10s..." && sleep 10
+            _drc=0; db_get_ssh_creds || _drc=$?
+            if [ "$_drc" -eq 0 ]; then _pass="$DB_SSH_PASS"; DB_SSH_PASS=""; break; fi
+            log "Database password lookup failed: $DB_ERROR"
+            [ "$_drc" -eq 2 ] && break                 # database unavailable: retrying will not help
+            [ "$_attempt" -eq 1 ] && log "Retrying in 10s..." && sleep 10
         done
     fi
 
     if [ -z "$_pass" ] || [ "$_pass" = "null" ]; then
-        log "Could not retrieve controller SSH password — cannot self-heal (re-run install.sh)"
+        log "Could not retrieve controller SSH password (no SSH_PASS in config, database lookup failed) — cannot self-heal (re-run install.sh)"
         return 1
     fi
 
@@ -255,7 +236,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     log "Another instance is running — exiting"
     exit 0
 fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null; rm -f "$TMP_DIR"/u5gmax-bandfix-* "$TMP_DIR"/mongo_ip.txt "$TMP_DIR"/ssh_*.txt "$TMP_DIR"/ssh_bg_stdin_* "$TMP_DIR"/known_hosts.tmp "$TMP_DIR"/reinstall_*' EXIT
+trap 'rmdir "$LOCK_DIR" 2>/dev/null; rm -f "$TMP_DIR"/u5gmax-bandfix-* "$TMP_DIR"/mongo_ip.txt "$TMP_DIR"/db_* "$TMP_DIR"/neigh_* "$TMP_DIR"/dbinfo* "$TMP_DIR"/ssh_*.txt "$TMP_DIR"/ssh_bg_stdin_* "$TMP_DIR"/known_hosts.tmp "$TMP_DIR"/reinstall_*' EXIT
 
 # --- Load config ---
 [ -f "$CONFIG" ] || die "Config not found: $CONFIG (run install.sh first)"
@@ -305,7 +286,7 @@ case "$PROFILE" in
         ;;
 esac
 
-# --- Get current U5G-Max IP (cache-first: skip mongo on normal cron runs) ---
+# --- Get current U5G-Max IP (cache-first: skip the database on normal cron runs) ---
 LAST_IP=""
 [ -f "$LAST_IP_FILE" ] && LAST_IP=$(tr -d '\r\n' < "$LAST_IP_FILE")
 
@@ -314,65 +295,118 @@ if printf '%s' "$LAST_IP" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]
     U5G_IP="$LAST_IP"
     log "U5G-Max IP (cached): $U5G_IP"
 else
-    log "No cached IP — querying MongoDB..."
-    U5G_IP=$(_query_mongo_ip)
-    log "MongoDB result: '$U5G_IP'"
-    [ -z "$U5G_IP" ] && die "MongoDB unavailable and no cached IP"
-    [ "$U5G_IP" = "null" ] && die "U5G-Max (UMBBE*) not found in MongoDB — is the modem adopted?"
+    log "No cached IP — asking the UniFi database..."
+    _drc=0; db_get_modem_ip || _drc=$?
+    if [ "$_drc" -eq 0 ]; then
+        U5G_IP="$DB_RESULT"
+        log "Database ($DB_BACKEND_USED) result: '$U5G_IP'"
+    else
+        _dberr="$DB_ERROR"
+        log "Database lookup failed: $_dberr"
+        _nrc=0; neigh_find_modem_ip "" || _nrc=$?
+        if [ "$_nrc" -eq 0 ]; then
+            U5G_IP="$DB_RESULT"
+            log "U5G-Max IP from the neighbour table (unverified fallback, matched by $NEIGH_METHOD): $U5G_IP"
+        elif [ "$_drc" -eq 1 ]; then
+            die "U5G-Max (UMBBE*) not found in the UniFi database — is the modem adopted?"
+        else
+            die "Database unavailable and no cached IP in $LAST_IP_FILE ($_dberr) — run 'u5gmax-bandfix dbinfo', set MODEM_MAC in config, or write the modem IP to $LAST_IP_FILE"
+        fi
+    fi
     validate_ip "$U5G_IP"
     _update_known_hosts "" "$U5G_IP"
 fi
 
 SSH_OPTS="-i $SSH_KEY -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
 
-# --- SSH connectivity check (if cached IP fails: poll MongoDB for new IP, then self-heal key) ---
+# --- SSH connectivity check (if cached IP fails: ask the database / neighbour table for a new IP, then self-heal key) ---
+# Report an SSH failure honestly: when we could not look up a current modem IP (database unavailable and the
+# neighbour fallback found nothing), the modem may just as well be online at a new address. Do not call that "offline".
+_report_ssh_failure() {
+    if [ "$_ip_checked" = 1 ]; then
+        log "WARNING: SSH to U5G-Max failed${1:+ $1} — device offline or unreachable"
+    else
+        log "WARNING: database unavailable and SSH to U5G-Max at $U5G_IP failed${1:+ $1} — the modem may be offline or have a new IP we cannot look up ($_dberr). Run 'u5gmax-bandfix dbinfo', set MODEM_MAC in config, or write the current IP to $LAST_IP_FILE"
+    fi
+}
+
 log "Checking SSH connectivity..."
 _chk="$TMP_DIR/ssh_chk.txt"
 if ! _ssh_bg "$_chk" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "exit 0"; then
-    log "SSH failed at $U5G_IP — polling MongoDB for updated IP (up to 5 attempts)..."
-    _fresh="" _poll=1
+    log "SSH failed at $U5G_IP — asking the UniFi database for an updated IP (up to 5 attempts)..."
+    _fresh="" _poll=1 _dberr="" _ip_checked=0
     while [ "$_poll" -le 5 ]; do
-        _fresh=$(_query_mongo_ip) || true
-        if printf '%s' "$_fresh" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
+        _drc=0; db_get_modem_ip || _drc=$?
+        if [ "$_drc" -eq 0 ]; then
+            _fresh="$DB_RESULT"
             break
         fi
-        log "MongoDB IP query returned empty (attempt $_poll/5) — retrying in 15s..."
+        _dberr="$DB_ERROR"
+        if [ "$_drc" -eq 2 ]; then
+            log "Database unavailable: $_dberr — not retrying"
+            break
+        fi
+        log "Database IP lookup failed (attempt $_poll/5): $_dberr — retrying in 15s..."
         sleep 15
         _poll=$((_poll + 1))
     done
-    if printf '%s' "$_fresh" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' && \
-            [ "$_fresh" != "$U5G_IP" ]; then
-        _update_known_hosts "$U5G_IP" "$_fresh"
-        U5G_IP="$_fresh"
+    if [ -n "$_fresh" ]; then
+        _ip_checked=1
+        if [ "$_fresh" != "$U5G_IP" ]; then
+            _update_known_hosts "$U5G_IP" "$_fresh"
+            U5G_IP="$_fresh"
+        fi
+    else
+        # Database could not tell us: try the gateway's neighbour table (unverified fallback, see u5gmax-db.sh)
+        _nrc=0; neigh_find_modem_ip "$U5G_IP" || _nrc=$?
+        if [ "$_nrc" -eq 0 ]; then
+            _ip_checked=1
+            if [ "$DB_RESULT" != "$U5G_IP" ]; then
+                _fresh="$DB_RESULT"
+                log "Neighbour table suggests the modem is now at $_fresh (unverified fallback, matched by $NEIGH_METHOD)"
+                if ( _update_known_hosts "$U5G_IP" "$_fresh" ); then
+                    U5G_IP="$_fresh"
+                else
+                    log "WARNING: Could not scan host key for $_fresh — keeping $U5G_IP"
+                    _ip_checked=0
+                fi
+            fi
+        else
+            log "Neighbour-table fallback found nothing: $DB_ERROR"
+        fi
     fi
     _refresh_credentials
     if ! _ssh_bg "$_chk" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "exit 0"; then
         if _reinstall_key "$U5G_IP"; then
             if ! _ssh_bg "$_chk" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "exit 0"; then
-                log "WARNING: SSH to U5G-Max failed even after key reinstall — device offline or network issue"
+                _report_ssh_failure "even after key reinstall"
                 exit 0
             fi
         else
-            log "WARNING: SSH to U5G-Max failed — device offline or unreachable"
+            _report_ssh_failure ""
             exit 0
         fi
     fi
 else
-    # SSH to cached IP succeeded — check if MongoDB has a newer IP and switch immediately
+    # SSH to cached IP succeeded — check if the database has a newer IP and switch immediately
     if [ -n "$LAST_IP" ]; then
-        _mongo_ip=$(_query_mongo_ip 2>/dev/null) || true
-        if printf '%s' "$_mongo_ip" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' && \
-                [ "$_mongo_ip" != "$U5G_IP" ]; then
-            log "INFO: IP changed ($U5G_IP → $_mongo_ip) — switching to new IP now"
-            if ( _update_known_hosts "$U5G_IP" "$_mongo_ip" ); then
-                U5G_IP="$_mongo_ip"
+        _drc=0; db_get_modem_ip || _drc=$?
+        if [ "$_drc" -eq 0 ] && [ "$DB_RESULT" != "$U5G_IP" ]; then
+            _db_ip="$DB_RESULT"
+            log "INFO: IP changed ($U5G_IP → $_db_ip) — switching to new IP now"
+            if ( _update_known_hosts "$U5G_IP" "$_db_ip" ); then
+                U5G_IP="$_db_ip"
                 log "INFO: Now using $U5G_IP for remainder of this run"
             else
-                log "WARNING: Could not scan host key for $_mongo_ip — continuing with $U5G_IP (still reachable)"
+                log "WARNING: Could not scan host key for $_db_ip — continuing with $U5G_IP (still reachable)"
             fi
+        elif [ "$_drc" -ne 0 ]; then
+            log "INFO: database lookup skipped ($DB_ERROR) — cached IP $U5G_IP works over SSH"
         fi
     fi
 fi
+# Remember the modem's MAC/interface so the neighbour fallback can find it after an IP change
+neigh_remember_modem "$U5G_IP" || true
 
 # --- Fetch ICCID live from modem (not from static config — survives SIM swaps) ---
 log "Reading ICCID from modem..."

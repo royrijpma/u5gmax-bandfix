@@ -12,6 +12,15 @@ The modem is detected automatically by searching for any `UMBBE*` model in Mongo
 
 ## Changelog
 
+### v1.6.0 (2026-12-08)
+- **Werkt weer op nieuwere UniFi-versies die PostgreSQL gebruiken in plaats van MongoDB.** Op bijvoorbeeld een UCG Fiber met een recente Network-app draait er geen MongoDB meer op poort 27117 (`mongo` geeft "Connection refused"), dus elke lookup van het modem-IP en de SSH-gegevens mislukte. Alle scripts gebruiken nu één gedeelde helper, `u5gmax-db.sh`, die zelf kiest: eerst MongoDB, en als die niet antwoordt PostgreSQL via `psql`. De PostgreSQL-verbinding stel je in via de config (`PG_PORT`, `PG_DB`, `PG_USER` of `PG_OS_USER`, optioneel `PG_HOST`/`PG_PASSWORD`). Ontbreekt er iets, dan zegt de foutmelding precies wat.
+- **Nieuw commando `u5gmax-bandfix dbinfo`** (ook menu-optie 9): laat zien in welke databasemodus de Network-app draait, welke PostgreSQL-poorten luisteren, en probeert op poort 5432 en 5434 de databases en tabellen te tonen. Met die uitvoer kunnen we de juiste instellingen invullen. Wachtwoorden worden nooit getoond.
+- **De PostgreSQL-queries zijn nog niet geverifieerd** (unverified). We kennen het schema nog niet; de standaardqueries zijn een gok en kun je vervangen met `PG_QUERY_MODEM_IP`, `PG_QUERY_SSH_USER` en `PG_QUERY_SSH_PASS`.
+- **Netjes terugvallen als de database onbereikbaar is.** De scripts gebruiken dan `last_ip.txt` en de `SSH_USER`/`SSH_PASS` uit de config. Het menu zegt niet meer "Modem offline" als eigenlijk de database onbereikbaar is, maar toont "Database unavailable — modem IP not checked", en bij het IP staat "(cached)".
+- **IP-herstel zonder database (onbevestigd):** als SSH naar het gecachte IP faalt, zoekt `band-fix.sh` de modem in de neighbour-tabel van de gateway (`ip neigh`): op MAC-adres (`MODEM_MAC` in de config, of het MAC dat we bij een eerdere geslaagde verbinding hebben onthouden), of anders door bij de buren een SSH-login met onze sleutel te proberen. Een wachtwoord sturen we alleen naar een adres dat op MAC-adres is gevonden.
+- `on-boot.sh` wacht niet meer tien minuten op een database die er niet is, maar wacht dan tot SSH op het gecachte IP antwoordt. Ook zocht het alleen naar model `UMBBE630`; nu naar elk `UMBBE*`-model.
+- `install.sh` vereist geen `mongo` meer. Is de database onbereikbaar, dan gebruikt het de gegevens van een eerdere installatie of vraagt het ze. Database- en modeminstellingen in de config blijven bij een herinstallatie bewaard, en `SSH_PASS` wordt nu tussen enkele aanhalingstekens weggeschreven.
+
 ### v1.5.3 (2026-10-20)
 - **Auto-fix: the `Signal:` line no longer stays "unavailable" for the whole menu session.** It was fetched once at startup and cached, so a menu opened before the SSH key was restored kept showing "unavailable" although the modem worked. A failed fetch is now retried on every menu redraw (at most once per 30 s, only while failing), the summary is refetched after "Force band check", "Switch ISP profile", "Reinstall SSH key" and "Schedule reboot", and the menu follows a `SSH_USER` that `band-fix.sh` rewrote in the config.
 
@@ -216,6 +225,7 @@ u5gmax-bandfix profile    # switch ISP profile
 u5gmax-bandfix logs       # show logs
 u5gmax-bandfix update     # update to latest version
 u5gmax-bandfix uninstall  # uninstall
+u5gmax-bandfix dbinfo     # database-info (MongoDB/PostgreSQL), zie hieronder
 ```
 
 ### Switching ISP profile
@@ -262,6 +272,43 @@ u5gmax-bandfix reboot-schedule
 
 The time you enter is in your **local system timezone** (shown on screen). Daily and weekly schedules survive a firmware update / reboot (restored automatically by `on-boot.sh`); a one-time schedule is not restored if the scheduled time has already passed.
 
+### Nieuwere UniFi-versies met PostgreSQL
+
+Sinds een recente versie van de Network-app staat de UniFi-data op sommige gateways (bijvoorbeeld de UCG Fiber) niet meer in MongoDB maar in PostgreSQL. Je ziet dat aan `-Dunifi.active.db.mode=postgresql` in het `unifi`-proces, en `mongo localhost:27117/ace` geeft dan "Connection refused".
+
+Wat we wel weten, gemeten op één UCG Fiber: PostgreSQL 14 luistert op `127.0.0.1` en `::1`, op poort 5432 en 5434 (cluster `14/apps` op 5434). Wat we nog **niet** weten: welke poort, database en gebruiker het Network-schema bevatten, en hoe de tabellen heten. Daarom:
+
+1. Draai `u5gmax-bandfix dbinfo` op de gateway en lees de uitvoer na voordat je hem deelt. Hij toont onder meer de databases en tabellen op poort 5432 en 5434 (via de OS-gebruiker `postgres`).
+2. Zet daarna de verbinding in `/data/u5gmax-bandfix/config`, bijvoorbeeld:
+
+   ```bash
+   DB_BACKEND=auto          # auto (standaard), mongo, postgres of none
+   PG_PORT=5434             # voorbeeld, nog niet bevestigd welke poort het is
+   PG_DB=...                # naam uit dbinfo
+   PG_OS_USER=postgres      # psql draaien als deze OS-gebruiker (peer-auth), of:
+   # PG_USER=...  PG_PASSWORD='...'  PG_HOST=127.0.0.1
+   # PSQL_BIN=/usr/lib/postgresql/14/bin/psql   # als psql niet in PATH staat
+   ```
+
+3. De standaard PostgreSQL-queries zijn **unverified**: ze gaan ervan uit dat er een tabel `device` (kolommen `model`, `ip`) en een tabel `setting` (kolommen `key`, `x_ssh_username`, `x_ssh_password`) is, net als in MongoDB. Klopt dat niet, vervang ze dan:
+
+   ```bash
+   PG_QUERY_MODEM_IP="SELECT ... LIMIT 1"
+   PG_QUERY_SSH_USER="SELECT ... LIMIT 1"
+   PG_QUERY_SSH_PASS="SELECT ... LIMIT 1"
+   ```
+
+   Elke query moet precies één waarde op de eerste regel teruggeven.
+
+Zolang de database niet werkt, blijft u5gmax-bandfix gewoon draaien met het laatst bekende IP (`last_ip.txt`) en de gecachte SSH-gegevens uit de config. Verandert het modem-IP (het is een WAN-adres dat kan wisselen), dan zoekt `band-fix.sh` de modem in de neighbour-tabel van de gateway. Dat werkt het best als je het MAC-adres van de modem in de config zet:
+
+```bash
+MODEM_MAC='xx:xx:xx:xx:xx:xx'   # MAC van de modem, te zien met: ip neigh
+MODEM_WAN_IFACE=eth3            # optioneel: alleen op deze interface zoeken
+```
+
+Deze neighbour-fallback is nog niet op een echte gateway getest (onbevestigd). Lukt alles niet, dan kun je het huidige IP ook zelf in `/data/u5gmax-bandfix/last_ip.txt` zetten.
+
 ### Check logs
 
 ```bash
@@ -280,6 +327,8 @@ tail -f /data/u5gmax-bandfix/band-fix.log
 # From the Cloud Gateway
 ICCID=$(grep ICCID_CACHE /data/u5gmax-bandfix/config | cut -d'"' -f2)
 U5G_IP=$(mongo --quiet localhost:27117/ace --eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")')
+# Op gateways met PostgreSQL werkt mongo niet; neem dan het laatst bekende IP:
+# U5G_IP=$(cat /data/u5gmax-bandfix/last_ip.txt)
 SSH_USER=$(grep SSH_USER /data/u5gmax-bandfix/config | cut -d'"' -f2)
 printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}' "$ICCID" \
   | ssh -i /data/u5gmax-bandfix/id_ed25519 "${SSH_USER}@${U5G_IP}" uiwwand-ctl

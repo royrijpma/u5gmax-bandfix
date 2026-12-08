@@ -18,11 +18,26 @@ OUT="$DATA_DIR/capture-$(date +%Y%m%d-%H%M%S).txt"
 # shellcheck disable=SC1090
 . "$CONFIG"
 
-U5G_IP=$(timeout 30 mongo --quiet localhost:27117/ace \
-    --eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")' 2>/dev/null | tr -d '\r\n')
-case "$U5G_IP" in
-    ''|null) echo "Geen UMBBE-device in MongoDB gevonden." >&2; exit 1 ;;
-esac
+# Modem-IP: UniFi-database (MongoDB of PostgreSQL, via de gedeelde helper), anders last_ip.txt
+# shellcheck disable=SC2034  # TMP_DIR wordt gebruikt door u5gmax-db.sh
+TMP_DIR="$DATA_DIR/tmp"
+U5G_IP=""
+if [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$DATA_DIR/u5gmax-db.sh"
+    if db_get_modem_ip; then
+        U5G_IP="$DB_RESULT"
+    else
+        echo "Database-lookup mislukt ($DB_ERROR), we gebruiken last_ip.txt." >&2
+    fi
+else
+    db_dump_modem_device() { echo "(u5gmax-db.sh ontbreekt: draai 'u5gmax-bandfix update')"; }
+fi
+if [ -z "$U5G_IP" ] && [ -f "$DATA_DIR/last_ip.txt" ]; then
+    U5G_IP=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt")
+fi
+printf '%s' "$U5G_IP" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || {
+    echo "Geen modem-IP: niet in de database gevonden en geen geldige last_ip.txt." >&2; exit 1; }
 
 SSH_OPTS="-i $SSH_KEY -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
 
@@ -47,9 +62,8 @@ ctl() { # ctl '<json>'
 {
     echo "capture van u5gmax-bandfix op $(date -u '+%Y-%m-%d %H:%M:%SZ')"
 
-    section "UCG: device-document uit MongoDB (gemaskeerd)"
-    timeout 30 mongo --quiet localhost:27117/ace \
-        --eval 'printjson(db.device.findOne({model:/^UMBBE/}))' 2>&1
+    section "UCG: device-document uit de UniFi-database (gemaskeerd)"
+    db_dump_modem_device 2>&1
 
     section "UCG: wan/network-config rond de modem"
     ip -br addr 2>&1

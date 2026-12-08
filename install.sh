@@ -186,7 +186,7 @@ msg ""
 
 # --- Prerequisite checks ---
 [ "$(id -u)" -eq 0 ] || die "Must run as root"
-command -v mongo   >/dev/null 2>&1 || die "mongo client not found"
+# No hard mongo requirement: newer UniFi Network versions use PostgreSQL (see u5gmax-db.sh)
 command -v ssh     >/dev/null 2>&1 || die "ssh not found"
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
 
@@ -204,8 +204,54 @@ rm -f "$DATA_DIR/.write_test"
 validate_ip() {
     local ip="$1"
     echo "$ip" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || \
-        die "Invalid IP address from MongoDB: '$ip'"
+        die "Invalid modem IP address: '$ip'"
 }
+
+# --- Ask a question on the terminal (works with `curl ... | bash`, where stdin is the script) ---
+_ask() { # _ask <prompt> <varname> [silent]
+    local _prompt="$1" _var="$2" _silent="${3:-}" _ans=""
+    local _src=/dev/stdin
+    { : < /dev/tty; } 2>/dev/null && _src=/dev/tty
+    if [ -n "$_silent" ]; then
+        read -r -s -p "$_prompt" _ans < "$_src" || true; printf '\n'
+    else
+        read -r -p "$_prompt" _ans < "$_src" || true
+    fi
+    printf -v "$_var" '%s' "$_ans"
+}
+
+# --- Shared database helper (MongoDB or PostgreSQL) ---
+INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd 2>/dev/null)" || INSTALLER_DIR=""
+DB_HELPER="$DATA_DIR/u5gmax-db.sh"
+DB_HELPER_SRC="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/u5gmax-db.sh"
+if [ -n "$INSTALLER_DIR" ] && [ -f "$INSTALLER_DIR/u5gmax-db.sh" ]; then
+    [ "$INSTALLER_DIR/u5gmax-db.sh" -ef "$DB_HELPER" ] || cp "$INSTALLER_DIR/u5gmax-db.sh" "$DB_HELPER"
+elif command -v curl >/dev/null 2>&1; then
+    curl -sSL "$DB_HELPER_SRC" -o "$DB_HELPER.new" && mv "$DB_HELPER.new" "$DB_HELPER" || \
+        { rm -f "$DB_HELPER.new"; warn "Could not download u5gmax-db.sh"; }
+elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$DB_HELPER.new" "$DB_HELPER_SRC" && mv "$DB_HELPER.new" "$DB_HELPER" || \
+        { rm -f "$DB_HELPER.new"; warn "Could not download u5gmax-db.sh"; }
+fi
+[ -f "$DB_HELPER" ] || die "u5gmax-db.sh not available (no local copy, download failed)"
+chmod 644 "$DB_HELPER"
+
+# Keep settings from an earlier install: database connection (DB_*/MONGO_*/PG_*/PSQL_BIN), modem MAC/interface
+# and the cached SSH credentials (used when the database is unavailable)
+_KEEP_CONFIG=""
+OLD_SSH_USER="" OLD_SSH_PASS=""
+if [ -f "$CONFIG" ]; then
+    _KEEP_CONFIG=$(grep -E '^(DB_BACKEND|MONGO_[A-Z_]+|PG_[A-Z_]+|PSQL_BIN|MODEM_MAC|MODEM_WAN_IFACE)=' "$CONFIG" 2>/dev/null) || true
+    # shellcheck source=/dev/null
+    OLD_SSH_USER=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_USER:-}")
+    # shellcheck source=/dev/null
+    OLD_SSH_PASS=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_PASS:-}")
+    [ -n "$_KEEP_CONFIG" ] && eval "$_KEEP_CONFIG"
+fi
+# shellcheck disable=SC2034  # TMP_DIR is used by the sourced u5gmax-db.sh
+TMP_DIR="$_TMP_DIR"
+# shellcheck source=u5gmax-db.sh
+. "$DB_HELPER"
 
 # --- Validate SSH username helper ---
 validate_ssh_user() {
@@ -214,29 +260,58 @@ validate_ssh_user() {
         die "Invalid SSH username: '$user'"
 }
 
-# --- Retrieve SSH credentials from MongoDB ---
-msg "Reading SSH credentials from UniFi MongoDB..."
-SSH_USER=$(mongo --quiet localhost:27117/ace \
-    --eval "print(db.setting.findOne({key:'mgmt'}).x_ssh_username)" < /dev/null 2>/dev/null | tr -d '\r\n') || true
-SSH_PASS=$(mongo --quiet localhost:27117/ace \
-    --eval "print(db.setting.findOne({key:'mgmt'}).x_ssh_password)" < /dev/null 2>/dev/null | tr -d '\r\n') || true
+# --- Retrieve SSH credentials: UniFi database, else earlier config, else ask ---
+msg "Reading SSH credentials from the UniFi database..."
+SSH_USER="" SSH_PASS=""
+_drc=0; db_get_ssh_creds || _drc=$?
+if [ "$_drc" -eq 0 ]; then
+    SSH_USER="$DB_SSH_USER"; SSH_PASS="$DB_SSH_PASS"; DB_SSH_PASS=""
+    ok "Credentials read from $DB_BACKEND_USED"
+else
+    warn "Database lookup failed: $DB_ERROR"
+    if [ -n "$OLD_SSH_USER" ] && [ -n "$OLD_SSH_PASS" ]; then
+        SSH_USER="$OLD_SSH_USER"; SSH_PASS="$OLD_SSH_PASS"
+        warn "Using the SSH credentials cached by an earlier install"
+    else
+        msg "Enter the device SSH credentials (shown in UniFi under the device SSH authentication settings)."
+        msg "Tip: after install, 'u5gmax-bandfix dbinfo' shows what we need to read them from PostgreSQL automatically."
+        _ask "  SSH username: " SSH_USER
+        _ask "  SSH password (not shown): " SSH_PASS silent
+    fi
+fi
 
 [ -z "$SSH_USER" ] || [ "$SSH_USER" = "null" ] && \
-    die "Could not read SSH username from MongoDB. Is SSH enabled in UniFi Network?"
+    die "No SSH username. Is device SSH enabled in UniFi Network?"
 [ -z "$SSH_PASS" ] || [ "$SSH_PASS" = "null" ] && \
-    die "Could not read SSH password from MongoDB"
+    die "No SSH password"
 
 # Validate SSH_USER
 validate_ssh_user "$SSH_USER"
 ok "SSH user: $SSH_USER"
 
-# --- Detect U5G-Max IP ---
-msg "Querying MongoDB for U5G-Max IP..."
-U5G_IP=$(mongo --quiet localhost:27117/ace \
-    --eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")' < /dev/null 2>/dev/null | tr -d '\r\n') || true
-
-[ -z "$U5G_IP" ] || [ "$U5G_IP" = "null" ] && \
-    die "U5G-Max (UMBBE*) not found in MongoDB — is the modem adopted?"
+# --- Detect U5G-Max IP: UniFi database, else neighbour table (unverified), else last_ip.txt, else ask ---
+msg "Asking the UniFi database for the U5G-Max IP..."
+U5G_IP=""
+_drc=0; db_get_modem_ip || _drc=$?
+if [ "$_drc" -eq 0 ]; then
+    U5G_IP="$DB_RESULT"
+elif [ "$_drc" -eq 1 ]; then
+    die "U5G-Max (UMBBE*) not found in the UniFi database ($DB_BACKEND_USED) — is the modem adopted?"
+else
+    warn "Database lookup failed: $DB_ERROR"
+    _nrc=0; neigh_find_modem_ip "" || _nrc=$?
+    _cached=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt" 2>/dev/null) || _cached=""
+    if [ "$_nrc" -eq 0 ]; then
+        U5G_IP="$DB_RESULT"
+        warn "Modem IP from the neighbour table (unverified, matched by $NEIGH_METHOD): $U5G_IP"
+    elif [ -n "$_cached" ]; then
+        warn "Cached IP from an earlier install: $_cached (may be outdated: the modem IP changes)"
+    fi
+    _typed=""
+    _ask "  U5G-Max IP [${U5G_IP:-$_cached}]: " _typed
+    U5G_IP="${_typed:-${U5G_IP:-$_cached}}"
+    [ -n "$U5G_IP" ] || die "No modem IP. Tip: 'ip neigh' on the WAN interface towards the modem shows it."
+fi
 
 validate_ip "$U5G_IP"
 ok "U5G-Max IP: $U5G_IP"
@@ -306,26 +381,32 @@ ok "ICCID: $ICCID"
 
 # --- Write config ---
 msg "Writing config file..."
-cat > "$CONFIG" << EOF
-# u5gmax-bandfix config — written by install.sh $(date)
-SSH_USER="$SSH_USER"
-SSH_PASS="$SSH_PASS"
-ICCID_CACHE="$ICCID"
-PROFILE="$PROFILE"
-PROFILE_NAME="$PROFILE_NAME"
-MODEM_MODEL="$MODEM_MODEL"
-LTE_REQUIRED="$LTE_REQUIRED"
-NR5G_SA_REQUIRED="$NR5G_SA_REQUIRED"
-NR5G_NSA_REQUIRED="$NR5G_NSA_REQUIRED"
-EOF
-chmod 600 "$CONFIG"
+# SSH_PASS single-quoted (same as band-fix.sh writes it), so any password survives `. config`.
+# Database/modem settings from an earlier install are kept.
+(
+    umask 077
+    {
+        printf '# u5gmax-bandfix config — written by install.sh %s\n' "$(date)"
+        printf "SSH_USER='%s'\n" "$SSH_USER"
+        printf "SSH_PASS='%s'\n" "$(printf '%s' "$SSH_PASS" | sed "s/'/'\\\\''/g")"
+        printf 'ICCID_CACHE="%s"\n' "$ICCID"
+        printf 'PROFILE="%s"\n' "$PROFILE"
+        printf 'PROFILE_NAME="%s"\n' "$PROFILE_NAME"
+        printf 'MODEM_MODEL="%s"\n' "$MODEM_MODEL"
+        printf 'LTE_REQUIRED="%s"\n' "$LTE_REQUIRED"
+        printf 'NR5G_SA_REQUIRED="%s"\n' "$NR5G_SA_REQUIRED"
+        printf 'NR5G_NSA_REQUIRED="%s"\n' "$NR5G_NSA_REQUIRED"
+        if [ -n "$_KEEP_CONFIG" ]; then printf '%s\n' "$_KEEP_CONFIG"; fi
+    } > "$CONFIG.new"
+)
+chmod 600 "$CONFIG.new"
+mv "$CONFIG.new" "$CONFIG"
 printf '%s\n' "$U5G_IP" > "$DATA_DIR/last_ip.txt"
 ok "Config written: $CONFIG"
 
 # --- Install band-fix.sh ---
 msg "Installing band-fix.sh..."
 SCRIPT_DEST="$DATA_DIR/band-fix.sh"
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd 2>/dev/null)" || INSTALLER_DIR=""
 if [ -f "$INSTALLER_DIR/band-fix.sh" ]; then
     cp "$INSTALLER_DIR/band-fix.sh" "$SCRIPT_DEST"
 elif command -v curl >/dev/null 2>&1; then

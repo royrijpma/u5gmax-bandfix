@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.5.3"
+VERSION="1.6.0"
 DATA_DIR="/data/u5gmax-bandfix"
 CONFIG="$DATA_DIR/config"
 SSH_KEY="$DATA_DIR/id_ed25519"
@@ -13,6 +13,10 @@ LOG_FILE="$DATA_DIR/band-fix.log"
 CRON_FILE="/etc/cron.d/u5gmax-bandfix"
 BAND_FIX="$DATA_DIR/band-fix.sh"
 REBOOT_CRON_FILE="/etc/cron.d/u5gmax-reboot"
+# shellcheck disable=SC2034  # TMP_DIR is used by the sourced u5gmax-db.sh
+TMP_DIR="$DATA_DIR/tmp"
+DB_HELPER="$DATA_DIR/u5gmax-db.sh"
+DB_HELPER_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/u5gmax-db.sh"
 
 # Colors
 R='\033[0;31m'; G='\033[0;32m'; Y='\033[1;33m'
@@ -170,9 +174,57 @@ _resolve_band_profile() {
 [ -f "$CONFIG" ] && source "$CONFIG" || true
 _resolve_band_profile
 
-get_ip() {
-    timeout 30 mongo --quiet localhost:27117/ace \
-        --eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")' < /dev/null 2>/dev/null | tr -d '\r\n' || echo ""
+# ── Database helper (MongoDB on older UniFi, PostgreSQL on newer; see u5gmax-db.sh) ──
+# An old CLI's "update" does not know this file yet: fetch it once when it is missing.
+if [ ! -f "$DB_HELPER" ] && [ -d "$DATA_DIR" ] && [ "$(id -u)" -eq 0 ] && command -v curl >/dev/null 2>&1; then
+    if curl -sSL --max-time 20 "$DB_HELPER_URL" -o "$DB_HELPER.new" 2>/dev/null && grep -q 'db_get_modem_ip' "$DB_HELPER.new"; then
+        mv "$DB_HELPER.new" "$DB_HELPER"; chmod 644 "$DB_HELPER"
+    else
+        rm -f "$DB_HELPER.new"
+    fi
+fi
+if [ -f "$DB_HELPER" ]; then
+    # shellcheck source=u5gmax-db.sh
+    . "$DB_HELPER"
+else
+    db_get_modem_ip()      { DB_ERROR="u5gmax-db.sh missing in $DATA_DIR (run 'u5gmax-bandfix update')"; DB_BACKEND_USED=none; return 2; }
+    db_get_ssh_creds()     { db_get_modem_ip; }
+    neigh_find_modem_ip()  { DB_ERROR="u5gmax-db.sh missing"; return 2; }
+    db_status_line()       { printf 'unavailable'; }
+    db_info()              { printf 'u5gmax-db.sh is missing in %s — run: u5gmax-bandfix update\n' "$DATA_DIR"; }
+    # shellcheck disable=SC2034  # same globals the real helper sets
+    DB_RESULT=""; DB_ERROR=""; DB_BACKEND_USED=""; DB_SSH_USER=""; DB_SSH_PASS=""; NEIGH_METHOD=""
+fi
+
+# resolve_ip — modem IP from the UniFi database, else last_ip.txt. Runs in the current shell (no $(...)) and sets:
+#   U5G_IP_FOUND  the IP (empty when unknown)
+#   U5G_IP_SRC    database | cache | ""
+#   U5G_IP_DBRC   return code of db_get_modem_ip (0 found, 1 not in database, 2 database unavailable, 3 query failed)
+#   U5G_IP_NOTE   why the database did not give the IP
+resolve_ip() {
+    local _c=""
+    U5G_IP_FOUND=""; U5G_IP_SRC=""; U5G_IP_NOTE=""; U5G_IP_DBRC=0
+    db_get_modem_ip || U5G_IP_DBRC=$?
+    if [ "$U5G_IP_DBRC" -eq 0 ]; then
+        U5G_IP_FOUND="$DB_RESULT"; U5G_IP_SRC="database"
+        return 0
+    fi
+    U5G_IP_NOTE="$DB_ERROR"
+    [ -f "$DATA_DIR/last_ip.txt" ] && _c=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt")
+    if printf '%s' "$_c" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
+        U5G_IP_FOUND="$_c"; U5G_IP_SRC="cache"
+        return 0
+    fi
+    return 1
+}
+
+# Human-readable "why we have no (fresh) IP" for messages
+ip_unknown_msg() {
+    if [ "$U5G_IP_DBRC" -eq 1 ]; then
+        printf 'U5G-Max not found in the UniFi database (%s).' "$U5G_IP_NOTE"
+    else
+        printf "Modem IP unknown: database unavailable (%s) and no cached IP. Run 'u5gmax-bandfix dbinfo'." "$U5G_IP_NOTE"
+    fi
 }
 
 get_last_run() {
@@ -192,12 +244,14 @@ get_last_result() {
         printf "${G}✓ ${PROFILE_NAME}-compliant${NC}"
     elif echo "$line" | grep -q "VERIFIED:"; then
         printf "${G}✓ Fixed & verified${NC}"
+    elif echo "$line" | grep -qi "database unavailable"; then
+        printf "${Y}⚠ Database unavailable — modem IP not checked${NC}"
     elif echo "$line" | grep -q "WARNING: SSH"; then
         printf "${Y}⚠ Modem offline${NC}"
     elif echo "$line" | grep -q "WCDMA"; then
         printf "${Y}⚠ WCDMA recovery${NC}"
     elif echo "$line" | grep -q "timed out\|timeout"; then
-        printf "${Y}⚠ MongoDB timeout${NC}"
+        printf "${Y}⚠ Database timeout${NC}"
     elif echo "$line" | grep -q "ERROR:"; then
         printf "${R}✗ Error — see logs${NC}"
     else
@@ -310,9 +364,14 @@ refresh_signal_summary() {
     # band-fix.sh may have rewritten SSH_USER in the config since this menu started (UniFi rotates it): follow it
     local _u; _u=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_USER:-}")
     [ -n "$_u" ] && printf '%s' "$_u" | grep -qE '^[a-zA-Z0-9_-]{1,32}$' && SSH_USER="$_u"
-    ip=$(get_ip)
-    if [ -z "$ip" ] || [ "$ip" = "null" ]; then
-        SIGNAL_SUMMARY="${R}modem offline${NC}"
+    resolve_ip || true
+    ip="$U5G_IP_FOUND"
+    if [ -z "$ip" ]; then
+        if [ "$U5G_IP_DBRC" -eq 1 ]; then
+            SIGNAL_SUMMARY="${R}modem not found in UniFi${NC}"
+        else
+            SIGNAL_SUMMARY="${Y}unavailable (modem IP unknown: database unavailable)${NC}"
+        fi
         return
     fi
     raw=$(printf '{"method":"get-radio-status"}' | timeout 8 ssh \
@@ -370,9 +429,19 @@ maybe_refresh_signal() {
 }
 
 print_header() {
-    local u5g_ip cron last_run result reboot_status
-    u5g_ip=$(get_ip)
-    [ -z "$u5g_ip" ] || [ "$u5g_ip" = "null" ] && u5g_ip="${R}offline${NC}"
+    local u5g_ip cron last_run result reboot_status db_line
+    resolve_ip || true
+    if [ "$U5G_IP_SRC" = "database" ]; then
+        u5g_ip="$U5G_IP_FOUND"
+    elif [ "$U5G_IP_SRC" = "cache" ]; then
+        u5g_ip="$U5G_IP_FOUND ${Y}(cached — not checked against UniFi)${NC}"
+    elif [ "$U5G_IP_DBRC" -eq 1 ]; then
+        u5g_ip="${R}not found in UniFi${NC}"
+    else
+        u5g_ip="${Y}unknown (database unavailable)${NC}"
+    fi
+    db_line=$(db_status_line)
+    [ "$db_line" = "unavailable" ] && db_line="${Y}unavailable${NC} — run 'u5gmax-bandfix dbinfo'"
     cron=$(cron_status)
     last_run=$(get_last_run)
     result=$(get_last_result)
@@ -386,6 +455,7 @@ print_header() {
     printf '╠══════════════════════════════════════════════╣\n'
     printf "${NC}"
     printf "  ${W}U5G-Max IP:${NC}  ${u5g_ip}\n"
+    printf "  ${W}Database:${NC}    %b\n" "$db_line"
     printf "  ${W}Cron:${NC}        %s\n" "$cron"
     printf "  ${W}Last run:${NC}    %s\n" "$last_run"
     printf "  ${W}Result:${NC}      %s\n" "$result"
@@ -406,6 +476,7 @@ print_menu() {
     printf "  ${W}6)${NC} Update to latest version\n"
     printf "  ${W}7)${NC} Uninstall\n"
     printf "  ${W}8)${NC} Schedule reboot (once / daily / weekly)\n"
+    printf "  ${W}9)${NC} Database info (MongoDB / PostgreSQL)\n"
     printf "  ${W}0)${NC} Exit\n"
     printf "${C}"
     printf '╚══════════════════════════════════════════════╝\n'
@@ -424,8 +495,11 @@ action_force_check() {
 action_band_status() {
     load_config
     local u5g_ip iccid current
-    u5g_ip=$(get_ip)
-    [ -z "$u5g_ip" ] || [ "$u5g_ip" = "null" ] && { printf "\n${R}U5G-Max not found in MongoDB.${NC}\n"; pause; return; }
+    if ! resolve_ip; then printf "\n${R}%s${NC}\n" "$(ip_unknown_msg)"; pause; return; fi
+    u5g_ip="$U5G_IP_FOUND"
+    if [ "$U5G_IP_SRC" = "cache" ]; then
+        printf "\n${Y}Using cached IP %s — the UniFi database is unavailable (%s).${NC}\n" "$u5g_ip" "$U5G_IP_NOTE"
+    fi
 
     printf "\n${Y}Querying U5G-Max band configuration...${NC}\n"
 
@@ -438,9 +512,7 @@ action_band_status() {
     _reinstall_ssh_key() {
         local _ip="$1"
         local _pass; _pass=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_PASS:-}")
-        [ -z "$_pass" ] && _pass=$(mongo --quiet localhost:27117/ace \
-            --eval 'var s=db.setting.findOne({key:"mgmt"}); print(s ? s.x_ssh_password : "null")' \
-            < /dev/null 2>/dev/null | tr -d '\r\n') || true
+        if [ -z "$_pass" ] && db_get_ssh_creds; then _pass="$DB_SSH_PASS"; DB_SSH_PASS=""; fi
         [ -z "$_pass" ] || [ "$_pass" = "null" ] && return 1
         local _pf; _pf=$(mktemp /tmp/.cli-pw-XXXXXX)
         chmod 600 "$_pf"
@@ -469,17 +541,28 @@ action_band_status() {
                 while [ "$attempt" -le 10 ]; do
                     printf "  Attempt %d/10 — retrying in 30s...\r" "$attempt"
                     sleep 30
-                    u5g_ip=$(get_ip)
-                    [ -n "$u5g_ip" ] && [ "$u5g_ip" != "null" ] || { attempt=$((attempt+1)); continue; }
+                    # Fresh IP: database, else neighbour table (unverified fallback), else the cached one
+                    if db_get_modem_ip; then
+                        u5g_ip="$DB_RESULT"
+                    elif neigh_find_modem_ip "" 2>/dev/null; then
+                        [ "$DB_RESULT" != "$u5g_ip" ] && printf "\n  Neighbour table suggests %s (unverified)\n" "$DB_RESULT"
+                        u5g_ip="$DB_RESULT"
+                    fi
                     ssh-keyscan -T 10 "$u5g_ip" > "$KNOWN_HOSTS" 2>/dev/null || true
                     _reinstall_ssh_key "$u5g_ip" 2>/dev/null || true
                     _try_ssh "$u5g_ip" && break
                     attempt=$((attempt+1))
                 done
                 if ! _try_ssh "$u5g_ip"; then
-                    printf "\n${R}U5G-Max did not come online within 5 minutes.${NC}\n"
+                    if [ "$U5G_IP_SRC" = "cache" ]; then
+                        printf "\n${R}No SSH to %s within 5 minutes. The database is unavailable, so we could not check for a new modem IP.${NC}\n" "$u5g_ip"
+                        printf "Run 'u5gmax-bandfix dbinfo', set MODEM_MAC in %s, or write the current IP to %s.\n" "$CONFIG" "$DATA_DIR/last_ip.txt"
+                    else
+                        printf "\n${R}U5G-Max did not come online within 5 minutes.${NC}\n"
+                    fi
                     pause; return
                 fi
+                printf '%s\n' "$u5g_ip" > "$DATA_DIR/last_ip.txt"
             fi
         fi
         printf "${G}Connected to %s${NC}\n" "$u5g_ip"
@@ -649,15 +732,20 @@ action_show_logs() {
 
 action_reinstall_key() {
     load_config
-    local u5g_ip ssh_pass
-    u5g_ip=$(get_ip)
-    [ -z "$u5g_ip" ] || [ "$u5g_ip" = "null" ] && { printf "\n${R}U5G-Max not online.${NC}\n"; pause; return; }
+    local u5g_ip ssh_pass=""
+    if ! resolve_ip; then printf "\n${R}%s${NC}\n" "$(ip_unknown_msg)"; pause; return; fi
+    u5g_ip="$U5G_IP_FOUND"
+    [ "$U5G_IP_SRC" = "cache" ] && printf "\n${Y}Using cached IP %s — the UniFi database is unavailable (%s).${NC}\n" "$u5g_ip" "$U5G_IP_NOTE"
 
     printf "\n${Y}Reinstalling SSH key on U5G-Max ($u5g_ip)...${NC}\n"
-    printf "Reading password from MongoDB...\n"
-    ssh_pass=$(timeout 30 mongo --quiet localhost:27117/ace \
-        --eval "print(db.setting.findOne({key:'mgmt'}).x_ssh_password)" < /dev/null 2>/dev/null | tr -d '\r\n') || true
-    [ -z "$ssh_pass" ] || [ "$ssh_pass" = "null" ] && { printf "${R}Could not read password from MongoDB.${NC}\n"; pause; return; }
+    printf "Reading SSH credentials from the UniFi database...\n"
+    if db_get_ssh_creds; then
+        SSH_USER="$DB_SSH_USER"; ssh_pass="$DB_SSH_PASS"; DB_SSH_PASS=""
+    else
+        printf "${Y}Database lookup failed (%s) — using the credentials cached in config.${NC}\n" "$DB_ERROR"
+        ssh_pass=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_PASS:-}")
+    fi
+    [ -z "$ssh_pass" ] || [ "$ssh_pass" = "null" ] && { printf "${R}No SSH password: database unavailable and none cached in config.${NC}\n"; pause; return; }
 
     # Re-scan host key (IP may have changed)
     ssh-keyscan -T 10 "$u5g_ip" > "$KNOWN_HOSTS" 2>/dev/null || true
@@ -832,6 +920,7 @@ action_update() {
         fi
     }
 
+    _update_file "$BASE/u5gmax-db.sh"       "$DATA_DIR/u5gmax-db.sh"             "644"
     _update_file "$BASE/band-fix.sh"        "$DATA_DIR/band-fix.sh"              "+x"
     _update_file "$BASE/on-boot.sh"         "$DATA_DIR/on-boot.sh"               "+x"
     _update_file "$BASE/uninstall.sh"       "$DATA_DIR/uninstall.sh"             "+x"
@@ -847,6 +936,11 @@ action_update() {
         printf "${Y}⚠ %d updated, %d failed.${NC}\n" "$ok" "$fail"
         pause
     fi
+}
+
+action_dbinfo() {
+    printf "\n"
+    db_info
 }
 
 action_uninstall() {
@@ -872,7 +966,7 @@ action_uninstall() {
 }
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
-# Non-interactive mode: u5gmax-bandfix check|status|profile|logs|update|uninstall
+# Non-interactive mode: u5gmax-bandfix check|status|profile|logs|update|uninstall|reboot-schedule|dbinfo
 if [ $# -gt 0 ]; then
     case "$1" in
         check)     action_force_check ;;
@@ -882,8 +976,9 @@ if [ $# -gt 0 ]; then
         update)    action_update ;;
         uninstall) action_uninstall ;;
         reboot-schedule) action_schedule_reboot ;;
+        dbinfo)    action_dbinfo ;;
         *)
-            printf "Usage: u5gmax-bandfix [check|status|profile|logs|update|uninstall|reboot-schedule]\n"
+            printf "Usage: u5gmax-bandfix [check|status|profile|logs|update|uninstall|reboot-schedule|dbinfo]\n"
             printf "       u5gmax-bandfix          (interactive menu)\n"
             exit 1
             ;;
@@ -910,6 +1005,7 @@ while true; do
         6) action_update ;;
         7) action_uninstall ;;
         8) action_schedule_reboot; refresh_signal_summary ;;
+        9) action_dbinfo; pause ;;
         0) clear; exit 0 ;;
         *) printf "\n${R}Invalid choice.${NC}\n"; sleep 1 ;;
     esac

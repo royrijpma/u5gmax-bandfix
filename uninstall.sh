@@ -18,8 +18,21 @@ echo ""
 if [ -f "$CONFIG" ] && [ -f "$SSH_KEY" ] && [ -f "$KNOWN_HOSTS" ]; then
     # shellcheck source=/dev/null
     source "$CONFIG"
-    U5G_IP=$(mongo --quiet localhost:27117/ace \
-        --eval "print(db.device.findOne({model:'UMBBE630'}).ip)" 2>/dev/null | tr -d '\r\n') || true
+    # Modem IP: UniFi database (MongoDB or PostgreSQL, see u5gmax-db.sh), else the cached last_ip.txt
+    U5G_IP=""
+    if [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
+        TMP_DIR="$DATA_DIR/tmp"
+        # shellcheck source=u5gmax-db.sh
+        . "$DATA_DIR/u5gmax-db.sh"
+        if db_get_modem_ip; then
+            U5G_IP="$DB_RESULT"
+        else
+            echo "Database lookup failed ($DB_ERROR) — using cached IP"
+        fi
+    fi
+    if [ -z "$U5G_IP" ] && [ -f "$DATA_DIR/last_ip.txt" ]; then
+        U5G_IP=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt")
+    fi
 
     if [ -n "$U5G_IP" ] && [ "$U5G_IP" != "null" ] && \
        echo "$U5G_IP" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then

@@ -20,7 +20,7 @@ log() {
 
 mkdir -p "$TMP_DIR"
 chmod 700 "$TMP_DIR"
-trap 'rm -f "$TMP_DIR"/reboot-* 2>/dev/null || true' EXIT
+trap 'rm -f "$TMP_DIR"/reboot-* "$TMP_DIR"/db_* 2>/dev/null || true' EXIT
 
 # --- Load config ---
 [ -f "$CONFIG" ] || { log "ERROR: config not found at $CONFIG — aborting"; exit 1; }
@@ -38,10 +38,20 @@ else
     log "Recurring ($REBOOT_SCHEDULE) schedule — keeping cron entry"
 fi
 
-# --- Get modem IP ---
+# --- Get modem IP (cached by band-fix.sh; the UniFi database is only asked when there is no cache) ---
 U5G_IP=""
 [ -f "$DATA_DIR/last_ip.txt" ] && U5G_IP=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt")
-[ -z "$U5G_IP" ] && { log "ERROR: no cached IP in last_ip.txt — aborting"; exit 1; }
+if [ -z "$U5G_IP" ] && [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
+    # shellcheck source=u5gmax-db.sh
+    . "$DATA_DIR/u5gmax-db.sh"
+    if db_get_modem_ip; then
+        U5G_IP="$DB_RESULT"
+    else
+        log "No cached IP and database lookup failed: $DB_ERROR"
+    fi
+fi
+[ -z "$U5G_IP" ] && { log "ERROR: no cached IP in last_ip.txt and no IP from the UniFi database — aborting"; exit 1; }
+printf '%s' "$U5G_IP" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || { log "ERROR: invalid modem IP '$U5G_IP' — aborting"; exit 1; }
 
 SSH_OPTS="-i $SSH_KEY -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
 
