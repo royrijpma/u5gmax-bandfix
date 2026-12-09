@@ -115,7 +115,11 @@ LTE_REQUIRED="1,3,7,20,28" NR5G_SA_REQUIRED="1,28,78" NR5G_NSA_REQUIRED="1,28,78
 sim=$(ctl '{"method":"get-sim-state"}')
 bf_iccid=$(printf '%s' "$sim" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['result']['iccid'])")
 check "band-fix ICCID parse + regex" bash -c "printf '%s' '$bf_iccid' | grep -qE '^[0-9]{18,20}$'"
-cur=$(printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}\n' "$bf_iccid" | "$CTL")
+# band-fix reads the live form first (no params), see _get_radio_pref in band-fix.sh
+cur=$(printf '{"method":"get-radio-pref"}\n' | "$CTL")
+check "live get-radio-pref has mode and no iccid" [ "$(jget "$cur" "d['result']['mode']")" = "5gnr,lte" ]
+check "live get-radio-pref has lte_band" [ "$(jget "$cur" "d['result']['lte_band']")" = "1,3,7,32,38" ]
+check "live get-radio-pref has no iccid key" [ "$(jget "$cur" "'iccid' in d['result']")" = "False" ]
 rat=$(printf '%s\n' '{"method":"get-radio-status"}' | "$CTL" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('result',{}).get('rat-mode-active',''))")
 check "band-fix RAT parse (not WCDMA)" [ "$rat" = 5G ]
 mism=$(python3 "$WORK/compliance.py" "$cur" "$LTE_REQUIRED" "$NR5G_SA_REQUIRED" "$NR5G_NSA_REQUIRED")
@@ -124,8 +128,8 @@ payload=$(printf '{"method":"set-radio-pref","params":{"iccid":"%s","mode":"5gnr
     "$bf_iccid" "$LTE_REQUIRED" "$NR5G_SA_REQUIRED" "$NR5G_NSA_REQUIRED")
 res=$(printf '%s\n' "$payload" | "$CTL")
 check "band-fix success grep '\"result\":{}'" bash -c "echo '$res' | grep -q '\"result\":{}'"
-ver=$(printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}\n' "$bf_iccid" | "$CTL")
-check "band-fix verify: compliant" [ -z "$(python3 "$WORK/compliance.py" "$ver" "$LTE_REQUIRED" "$NR5G_SA_REQUIRED" "$NR5G_NSA_REQUIRED")" ]
+ver=$(printf '{"method":"get-radio-pref"}\n' | "$CTL")
+check "band-fix verify (live form): compliant" [ -z "$(python3 "$WORK/compliance.py" "$ver" "$LTE_REQUIRED" "$NR5G_SA_REQUIRED" "$NR5G_NSA_REQUIRED")" ]
 res=$(printf '%s\n' '{"method":"set-radio-pref","params":{"iccid":"'"$bf_iccid"'","mode":"5gnr,lte"}}' | "$CTL")
 check "band-fix WCDMA recovery call (mode only)" bash -c "echo '$res' | grep -q '\"result\":{}'"
 

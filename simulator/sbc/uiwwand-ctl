@@ -165,6 +165,12 @@ def radio_status(s):
 
 # ---------------------------------------------------------------- methods
 
+# Legacy 2G/3G band classes the real modem lists in the live get-radio-pref (unused: mode is 5gnr,lte)
+LEGACY_BANDS = ("bc-0-a-system, bc-0-b-system, bc-1-all-blocks, bc-2, bc-3-a-system, bc-4-all-blocks, "
+                "bc-5-all-blocks, gsm-dcs-1800, gsm-900-extended, gsm-900-primary, bc-6, bc-7, bc-8, bc-9, "
+                "bc-10, bc-11, gsm-450, gsm-480, gsm-750, gsm-850, gsm-900-railways, gsm-pcs-1900")
+
+
 def iccid_ok(st, params):
     return isinstance(params, dict) and params.get("iccid") == st["sim-state"].get("iccid")
 
@@ -230,6 +236,12 @@ def handle_wwan(s, method, params):
     if method == "get-radio-status":
         return {"result": radio_status(s)}
     if method == "get-radio-pref":
+        if not params:
+            # Live form (no params): the modem's current selection preference. Seen on firmware
+            # 8.0.4: no iccid, plus a legacy "band" list. The iccid form below returns the stored profile.
+            live = {k: v for k, v in st["radio-pref"].items() if k != "iccid"}
+            live["band"] = LEGACY_BANDS
+            return {"result": live}
         return {"result": st["radio-pref"]} if iccid_ok(st, params) else ERROR
     if method == "set-radio-pref":
         return set_radio_pref(s, params)
