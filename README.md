@@ -4,7 +4,7 @@ Automatically enforce ISP band restrictions on the UniFi U5G-Max modem — persi
 
 Supports **Odido NL** and **Free Mobile FR** out of the box, plus a **Custom** profile with an interactive band picker for any other ISP/country. Switching profiles takes one command.
 
-The modem is detected automatically by searching for any `UMBBE*` model in MongoDB — works regardless of hardware revision (UMBBE630, UMBBE631, or future variants).
+The modem is detected automatically by searching for any `UMBBE*` model in the controller database (MongoDB, or PostgreSQL on newer UniFi versions) — works regardless of hardware revision (UMBBE630, UMBBE631, or future variants). If the database cannot be read, the scripts fall back to the cached IP and to the modem's MAC address (`MODEM_MAC` in the config).
 
 > Inspired by [udm-iptv](https://github.com/fabianishere/udm-iptv)
 
@@ -20,6 +20,10 @@ The modem is detected automatically by searching for any `UMBBE*` model in Mongo
 - **IP-herstel zonder database (onbevestigd):** als SSH naar het gecachte IP faalt, zoekt `band-fix.sh` de modem in de neighbour-tabel van de gateway (`ip neigh`): op MAC-adres (`MODEM_MAC` in de config, of het MAC dat we bij een eerdere geslaagde verbinding hebben onthouden), of anders door bij de buren een SSH-login met onze sleutel te proberen. Een wachtwoord sturen we alleen naar een adres dat op MAC-adres is gevonden.
 - `on-boot.sh` wacht niet meer tien minuten op een database die er niet is, maar wacht dan tot SSH op het gecachte IP antwoordt. Ook zocht het alleen naar model `UMBBE630`; nu naar elk `UMBBE*`-model.
 - `install.sh` vereist geen `mongo` meer. Is de database onbereikbaar, dan gebruikt het de gegevens van een eerdere installatie of vraagt het ze. Database- en modeminstellingen in de config blijven bij een herinstallatie bewaard, en `SSH_PASS` wordt nu tussen enkele aanhalingstekens weggeschreven.
+
+- **Gemeten op een UCG Fiber (2026-12-08):** het Network-proces draait met `-Dunifi.active.db.mode=postgresql`, er is geen MongoDB-proces meer, en PostgreSQL 14 (cluster `14/apps`) luistert op 127.0.0.1 en ::1, poort 5432 en 5434. Welke database, tabel en gebruiker het Network-schema bevat, is nog niet bevestigd. Dat blijkt uit `u5gmax-bandfix dbinfo`.
+- **Tip bij een UCG Fiber met PostgreSQL:** zet `MODEM_MAC='<mac van de modem>'` in `/data/u5gmax-bandfix/config`. De modem hangt dan op een WAN-poort (bijvoorbeeld `eth3`) met een /30-adres van de provider, dat bij een nieuw IP van de provider verandert. Met het MAC-adres vinden we hem weer terug via `ip neigh`, ook zonder database.
+- **Nieuw in de repo (ontwikkelhulp, wordt niet geïnstalleerd):** `simulator/capture.sh` verzamelt read-only de gegevens van een echte U5G-Max (gemaskeerd), en `simulator/sbc/` bevat een eerste opzet om een U5G-Max na te bootsen op een Linux-SBC: een nep-`uiwwand-ctl` en `uiconnmon-ctl`, `failover.sh` (GRE en NAT zoals de modem in failover-modus) en tests. Het inform/adoptie-deel ontbreekt nog, dus een controller adopteert de nep-modem nog niet. De GRE-aanmaak zelf is nog niet op echte hardware getest.
 
 ### v1.5.3 (2026-10-20)
 - **Auto-fix: the `Signal:` line no longer stays "unavailable" for the whole menu session.** It was fetched once at startup and cached, so a menu opened before the SSH key was restored kept showing "unavailable" although the modem worked. A failed fetch is now retried on every menu redraw (at most once per 30 s, only while failing), the summary is refetched after "Force band check", "Switch ISP profile", "Reinstall SSH key" and "Schedule reboot", and the menu follows a `SSH_USER` that `band-fix.sh` rewrote in the config.
