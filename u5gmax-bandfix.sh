@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.6.1"
+VERSION="1.6.2"
 DATA_DIR="/data/u5gmax-bandfix"
 CONFIG="$DATA_DIR/config"
 SSH_KEY="$DATA_DIR/id_ed25519"
@@ -190,6 +190,8 @@ else
     db_get_modem_ip()      { DB_ERROR="u5gmax-db.sh missing in $DATA_DIR (run 'u5gmax-bandfix update')"; DB_BACKEND_USED=none; return 2; }
     db_get_ssh_creds()     { db_get_modem_ip; }
     neigh_find_modem_ip()  { DB_ERROR="u5gmax-db.sh missing"; return 2; }
+    modem_install_dropbear_key() { return 0; }
+        WWAN_CTL="uiwwand-ctl"
     db_status_line()       { printf 'unavailable'; }
     db_info()              { printf 'u5gmax-db.sh is missing in %s — run: u5gmax-bandfix update\n' "$DATA_DIR"; }
     # shellcheck disable=SC2034  # same globals the real helper sets
@@ -377,7 +379,7 @@ refresh_signal_summary() {
     raw=$(printf '{"method":"get-radio-status"}' | timeout 8 ssh \
         -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" \
-        "${SSH_USER}@${ip}" uiwwand-ctl 2>/dev/null) || true
+        "${SSH_USER}@${ip}" "$WWAN_CTL" 2>/dev/null) || true
     if [ -z "$raw" ]; then
         SIGNAL_SUMMARY="${Y}unavailable${NC}"
         return
@@ -524,6 +526,7 @@ action_band_status() {
             -o ConnectTimeout=10 \
             "${SSH_USER}@${_ip}" < /dev/null 2>/dev/null
         local _rc=$?
+        if [ "$_rc" -eq 0 ]; then modem_install_dropbear_key "$_pf" "${SSH_USER}@${_ip}" || _rc=1; fi
         rm -f "$_pf"
         return $_rc
     }
@@ -570,17 +573,17 @@ action_band_status() {
 
     # Get live ICCID
     iccid=$(printf '{"method":"get-sim-state"}' \
-        | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "uiwwand-ctl" 2>/dev/null \
+        | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "$WWAN_CTL" 2>/dev/null \
         | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['result']['iccid'])" 2>/dev/null) || iccid="${ICCID_CACHE:-}"
 
     [ -z "$iccid" ] && { printf "${R}Could not read ICCID.${NC}\n"; pause; return; }
 
     # Live preference first (parameter-less form); fall back to the stored per-SIM profile
     current=$(printf '{"method":"get-radio-pref"}' \
-        | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "uiwwand-ctl" 2>/dev/null) || current=""
+        | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "$WWAN_CTL" 2>/dev/null) || current=""
     if ! printf '%s' "$current" | grep -q '"mode"'; then
         current=$(printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}' "$iccid" \
-            | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "uiwwand-ctl" 2>/dev/null) || \
+            | ssh $(ssh_opts) "${SSH_USER}@${u5g_ip}" "$WWAN_CTL" 2>/dev/null) || \
             { printf "${R}Could not read band config from modem.${NC}\n"; pause; return; }
     fi
 
@@ -765,6 +768,7 @@ action_reinstall_key() {
         -o UserKnownHostsFile="$KNOWN_HOSTS" \
         -o ConnectTimeout=10 \
         "${SSH_USER}@${u5g_ip}" 2>/dev/null && \
+        modem_install_dropbear_key "$_PASS_FILE" "${SSH_USER}@${u5g_ip}" && \
         printf "${G}✓ SSH key reinstalled.${NC}\n" || \
         printf "${R}✗ Failed — check connectivity.${NC}\n"
 

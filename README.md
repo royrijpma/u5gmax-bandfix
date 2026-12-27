@@ -12,6 +12,13 @@ The modem is detected automatically by searching for any `UMBBE*` model in the c
 
 ## Changelog
 
+### v1.6.2 (2026-12-27)
+- **PostgreSQL werkt nu zonder instellingen in te vullen.** De standaardwaarden zijn poort `5434`, database `unifi-network`, OS-gebruiker `postgres`, en de tabellen `config.device` en `config.setting`. Dit schema is uitgezocht door volkermauel in [pull request #6](https://github.com/royrijpma/u5gmax-bandfix/pull/6), op een UDM Pro Max met UniFi OS 6.0.17 en Network 10.6.109. Draait de Network-app in postgresql-modus, dan slaan we MongoDB over. Oudere versies met MongoDB blijven werken.
+- **Modemfirmware 8:** geeft `uiwwand-ctl` geen antwoord, dan sturen we dezelfde opdracht via `ubus`. Werkt inloggen met de SSH-sleutel na `ssh-copy-id` nog niet, dan zetten we hem ook in `/etc/dropbear/authorized_keys`. Ook dit komt uit pull request #6.
+- **Opnieuw installeren bewaart het rebootschema.** `install.sh` gooide de `REBOOT_*`-regels uit de config, waardoor een geplande reboot niet meer werkte. Ook bewaart `install.sh` nu een lokale kopie van het commando, zodat `on-boot.sh` na een firmware-update dezelfde versie terugzet.
+- **`uninstall.sh` haalt de SSH-sleutel nu echt van het modem.** De vergelijking miste sleutels met een opmerking erachter.
+- Getest met een echte PostgreSQL- en SSH-server en het nagebootste modem uit `simulator/sbc`, nog niet op een echt modem.
+
 ### v1.6.1 (2026-12-09)
 - **Fix: de bandcontrole leest nu eerst de live voorkeur van de modem.** `get-radio-pref` heeft twee vormen: zonder parameters geeft het de live selectievoorkeur van de modem, met `iccid` een opgeslagen profiel per SIM. Dat profiel kan er in orde uitzien terwijl een reboot of een configpush van de controller de live voorkeur heeft teruggezet, en dat is juist wat deze tool moet vangen. Op een verse installatie gaf de `iccid`-vorm ook een lege lijst. `band-fix.sh` (ophalen, ophalen na WCDMA-herstel en controleren) en "Show current band status" lezen nu eerst de vorm zonder parameters en vallen alleen terug op de `iccid`-vorm als dat geen bruikbaar antwoord geeft. Gemeld en uitgezocht door nicolasdesilles in pull request #3 (firmware 7.5.3); de live vorm is hier ook gecontroleerd op firmware 8.0.4 (UCG Fiber) en geeft dezelfde bandlijsten terug, plus een extra veld `band` met de oude 2G/3G-klassen, dat we niet gebruiken. Het deel van die pull request dat `/etc/uiwwand.json` op de modem aanpast met `sed -i` is bewust niet overgenomen.
 
@@ -283,29 +290,21 @@ The time you enter is in your **local system timezone** (shown on screen). Daily
 
 Sinds een recente versie van de Network-app staat de UniFi-data op sommige gateways (bijvoorbeeld de UCG Fiber) niet meer in MongoDB maar in PostgreSQL. Je ziet dat aan `-Dunifi.active.db.mode=postgresql` in het `unifi`-proces, en `mongo localhost:27117/ace` geeft dan "Connection refused".
 
-Wat we wel weten, gemeten op één UCG Fiber: PostgreSQL 14 luistert op `127.0.0.1` en `::1`, op poort 5432 en 5434 (cluster `14/apps` op 5434). Wat we nog **niet** weten: welke poort, database en gebruiker het Network-schema bevatten, en hoe de tabellen heten. Daarom:
+Normaal hoef je niets in te stellen. Controleer het met `u5gmax-bandfix dbinfo`: onderaan staan het gevonden modem-IP en de SSH-gebruiker. Wachtwoorden worden nooit getoond.
 
-1. Draai `u5gmax-bandfix dbinfo` op de gateway en lees de uitvoer na voordat je hem deelt. Hij toont onder meer de databases en tabellen op poort 5432 en 5434 (via de OS-gebruiker `postgres`).
-2. Zet daarna de verbinding in `/data/u5gmax-bandfix/config`, bijvoorbeeld:
+Wijkt jouw gateway af, dan kun je in `/data/u5gmax-bandfix/config` deze waarden overschrijven:
 
-   ```bash
-   DB_BACKEND=auto          # auto (standaard), mongo, postgres of none
-   PG_PORT=5434             # voorbeeld, nog niet bevestigd welke poort het is
-   PG_DB=...                # naam uit dbinfo
-   PG_OS_USER=postgres      # psql draaien als deze OS-gebruiker (peer-auth), of:
-   # PG_USER=...  PG_PASSWORD='...'  PG_HOST=127.0.0.1
-   # PSQL_BIN=/usr/lib/postgresql/14/bin/psql   # als psql niet in PATH staat
-   ```
+```bash
+DB_BACKEND=auto          # auto (standaard), mongo, postgres of none
+PG_PORT=5434
+PG_DB=unifi-network
+PG_OS_USER=postgres      # psql draaien als deze OS-gebruiker, of:
+# PG_USER=...  PG_PASSWORD='...'  PG_HOST=127.0.0.1
+# PSQL_BIN=/usr/lib/postgresql/14/bin/psql   # als psql niet in PATH staat
+# PG_QUERY_MODEM_IP="SELECT ... LIMIT 1"     # ook: PG_QUERY_SSH_USER, PG_QUERY_SSH_PASS
+```
 
-3. De standaard PostgreSQL-queries zijn **unverified**: ze gaan ervan uit dat er een tabel `device` (kolommen `model`, `ip`) en een tabel `setting` (kolommen `key`, `x_ssh_username`, `x_ssh_password`) is, net als in MongoDB. Klopt dat niet, vervang ze dan:
-
-   ```bash
-   PG_QUERY_MODEM_IP="SELECT ... LIMIT 1"
-   PG_QUERY_SSH_USER="SELECT ... LIMIT 1"
-   PG_QUERY_SSH_PASS="SELECT ... LIMIT 1"
-   ```
-
-   Elke query moet precies één waarde op de eerste regel teruggeven.
+Elke eigen query moet precies één waarde op de eerste regel teruggeven.
 
 Zolang de database niet werkt, blijft u5gmax-bandfix gewoon draaien met het laatst bekende IP (`last_ip.txt`) en de gecachte SSH-gegevens uit de config. Verandert het modem-IP (het is een WAN-adres dat kan wisselen), dan zoekt `band-fix.sh` de modem in de neighbour-tabel van de gateway. Dat werkt het best als je het MAC-adres van de modem in de config zet:
 

@@ -100,7 +100,7 @@ _port22_open() {
     local _rc=0
     ( exec 3<>"/dev/tcp/$1/22" ) 2>/dev/null &
     local _pid=$!
-    ( sleep 10 && kill -9 "$_pid" 2>/dev/null ) &
+    ( sleep 10 && kill -9 "$_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kpid=$!
     { wait "$_pid" 2>/dev/null; } || _rc=$?
     kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true

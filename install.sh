@@ -236,12 +236,12 @@ fi
 [ -f "$DB_HELPER" ] || die "u5gmax-db.sh not available (no local copy, download failed)"
 chmod 644 "$DB_HELPER"
 
-# Keep settings from an earlier install: database connection (DB_*/MONGO_*/PG_*/PSQL_BIN), modem MAC/interface
-# and the cached SSH credentials (used when the database is unavailable)
+# Keep settings from an earlier install: database connection (DB_*/MONGO_*/PG_*/PSQL_BIN), modem MAC/interface,
+# reboot schedule and the cached SSH credentials (used when the database is unavailable)
 _KEEP_CONFIG=""
 OLD_SSH_USER="" OLD_SSH_PASS=""
 if [ -f "$CONFIG" ]; then
-    _KEEP_CONFIG=$(grep -E '^(DB_BACKEND|MONGO_[A-Z_]+|PG_[A-Z_]+|PSQL_BIN|MODEM_MAC|MODEM_WAN_IFACE)=' "$CONFIG" 2>/dev/null) || true
+    _KEEP_CONFIG=$(grep -E '^(DB_BACKEND|MONGO_[A-Z_]+|PG_[A-Z_]+|PSQL_BIN|MODEM_MAC|MODEM_WAN_IFACE|REBOOT_[A-Z_]+)=' "$CONFIG" 2>/dev/null) || true
     # shellcheck source=/dev/null
     OLD_SSH_USER=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_USER:-}")
     # shellcheck source=/dev/null
@@ -358,6 +358,7 @@ else
         "${SSH_USER}@${U5G_IP}" < /dev/null 2>/dev/null || \
         die "ssh-copy-id failed — check password and connectivity to $U5G_IP"
 
+    modem_install_dropbear_key "$_PASS_FILE" "${SSH_USER}@${U5G_IP}" || true
     rm -f "$_PASS_FILE"; _PASS_FILE=""
 
     # Verify keyless SSH works
@@ -370,7 +371,7 @@ fi
 # --- Retrieve ICCID ---
 msg "Reading ICCID from U5G-Max SIM..."
 ICCID=$(printf '{"method":"get-sim-state"}' \
-    | ssh $SSH_STRICT_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" \
+    | ssh $SSH_STRICT_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" \
     | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['result']['iccid'])" 2>/dev/null) || true
 
 [ -z "$ICCID" ] && die "Could not read ICCID — SIM initialized? Try again in 2 minutes."
@@ -443,6 +444,8 @@ elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$CLI_SRC" -o "$CLI_DEST" || warn "Could not download u5gmax-bandfix.sh"
 fi
 [ -f "$CLI_DEST" ] && chmod +x "$CLI_DEST" && ok "CLI installed: type 'u5gmax-bandfix' to manage"
+# Local copy: on-boot.sh restores the command from it after a firmware update
+[ -f "$CLI_DEST" ] && cp "$CLI_DEST" "$DATA_DIR/u5gmax-bandfix.sh"
 
 # --- Install on-boot.sh to /data/ ---
 msg "Installing on-boot.sh..."

@@ -68,6 +68,9 @@ else
     db_get_modem_ip()      { DB_ERROR="u5gmax-db.sh missing in $DATA_DIR (run 'u5gmax-bandfix update')"; DB_BACKEND_USED=none; return 2; }
     db_get_ssh_creds()     { db_get_modem_ip; }
     neigh_find_modem_ip()  { DB_ERROR="u5gmax-db.sh missing"; return 2; }
+    modem_install_dropbear_key() { return 0; }
+    wwan_result_empty() { printf '%s' "$1" | grep -q '"result":{}'; }
+    WWAN_CTL="uiwwand-ctl"
     neigh_remember_modem() { return 0; }
     DB_RESULT=""; DB_ERROR=""; DB_BACKEND_USED=""; DB_SSH_USER=""; DB_SSH_PASS=""; NEIGH_METHOD=""
 fi
@@ -87,7 +90,7 @@ _ssh_bg() {
     : > "$_out"
     ssh "$@" < "$_in" > "$_out" 2>/dev/null &
     local _pid=$!
-    ( sleep 20 && kill -9 "$_pid" 2>/dev/null ) &
+    ( sleep 20 && kill -9 "$_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kpid=$!
     { wait "$_pid" 2>/dev/null; } || _rc=$?
     kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true
@@ -96,7 +99,7 @@ _ssh_bg() {
 }
 
 # --- Helper: read the modem's radio preferences (live form first) ---
-# uiwwand-ctl get-radio-pref has two forms:
+# get-radio-pref has two forms:
 #   {"method":"get-radio-pref"}                       the modem's LIVE selection preference
 #   {"method":"get-radio-pref","params":{"iccid":X}}  a stored per-SIM profile (can look
 #       compliant after a reboot or a controller config push has reset the live preference)
@@ -109,12 +112,12 @@ _get_radio_pref() {
     local _out="$1" _tag="$2" _rc=0 _req
     _req="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-${_tag}.json"
     printf '{"method":"get-radio-pref"}\n' > "$_req"
-    _ssh_bg "$_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_req" || _rc=$?
+    _ssh_bg "$_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_req" || _rc=$?
     if [ "$_rc" -ne 0 ] || [ ! -s "$_out" ] || ! grep -q '"mode"' "$_out"; then
         log "Parameter-less get-radio-pref gave no usable answer - falling back to the iccid form"
         _rc=0
         printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}\n' "$ICCID" > "$_req"
-        _ssh_bg "$_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_req" || _rc=$?
+        _ssh_bg "$_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_req" || _rc=$?
     fi
     rm -f "$_req"
     return "$_rc"
@@ -133,7 +136,7 @@ _update_known_hosts() {
     : > "$TMP_DIR/known_hosts.tmp"
     ssh-keyscan -T 10 "$_new" > "$TMP_DIR/known_hosts.tmp" 2>/dev/null &
     local _kspid=$!
-    ( sleep 15 && kill -9 "$_kspid" 2>/dev/null ) &
+    ( sleep 15 && kill -9 "$_kspid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kkpid=$!
     { wait "$_kspid" 2>/dev/null; } || _rc=$?
     kill "$_kkpid" 2>/dev/null; wait "$_kkpid" 2>/dev/null || true
@@ -208,7 +211,7 @@ _reinstall_key() {
     : > "$TMP_DIR/reinstall_kh.tmp"
     ssh-keyscan -T 10 "$_ip" > "$TMP_DIR/reinstall_kh.tmp" 2>/dev/null &
     local _kspid=$!
-    ( sleep 15 && kill -9 "$_kspid" 2>/dev/null ) &
+    ( sleep 15 && kill -9 "$_kspid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kkpid=$!
     { wait "$_kspid" 2>/dev/null; } || true
     kill "$_kkpid" 2>/dev/null; wait "$_kkpid" 2>/dev/null || true
@@ -233,16 +236,21 @@ _reinstall_key() {
         -o ConnectTimeout=10 \
         "${SSH_USER}@${_ip}" < /dev/null > /dev/null 2>/dev/null &
     local _scpid=$!
-    ( sleep 30 && kill -9 "$_scpid" 2>/dev/null ) &
+    ( sleep 30 && kill -9 "$_scpid" 2>/dev/null ) >/dev/null 2>&1 &
     local _sckpid=$!
     { wait "$_scpid" 2>/dev/null; } || _rc=$?
     kill "$_sckpid" 2>/dev/null; wait "$_sckpid" 2>/dev/null || true
-    rm -f "$_pf"
 
     if [ $_rc -ne 0 ]; then
+        rm -f "$_pf"
         log "ssh-copy-id failed (rc=$_rc) — wrong password or sshd configuration changed"
         return 1
     fi
+
+    if ! modem_install_dropbear_key "$_pf" "${SSH_USER}@${_ip}"; then
+        log "WARNING: key copied, but key login on $_ip still fails"
+    fi
+    rm -f "$_pf"
 
     log "SSH key reinstalled on $_ip"
     return 0
@@ -438,7 +446,7 @@ log "Reading ICCID from modem..."
 _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-sim.json"
 _ssh_out="$TMP_DIR/ssh_sim.txt"
 printf '%s\n' '{"method":"get-sim-state"}' > "$_tmpfile"
-_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_tmpfile" || true
+_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || true
 _sim_out=$(cat "$_ssh_out")
 rm -f "$_tmpfile" "$_ssh_out"
 ICCID=$(printf '%s' "$_sim_out" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['result']['iccid'])" 2>/dev/null) || true
@@ -468,7 +476,7 @@ log "Fetching current band config..."
 _ssh_out="$TMP_DIR/ssh_get.txt"
 _get_radio_pref "$_ssh_out" "get" || \
     { rm -f "$_ssh_out"; die "get-radio-pref failed"; }
-CURRENT=$(cat "$_ssh_out")
+CURRENT=$(tr -d '\r\n\t' < "$_ssh_out")
 rm -f "$_ssh_out"
 
 if [ -z "$CURRENT" ]; then
@@ -481,7 +489,7 @@ log "Current: $CURRENT"
 _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-rat-st.json"
 _ssh_out="$TMP_DIR/ssh_rat_st.txt"
 printf '%s\n' '{"method":"get-radio-status"}' > "$_tmpfile"
-_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_tmpfile" || true
+_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || true
 RAT_STATUS=$(cat "$_ssh_out")
 rm -f "$_tmpfile" "$_ssh_out"
 RAT_MODE=$(printf '%s' "$RAT_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('result',{}).get('rat-mode-active',''))" 2>/dev/null) || true
@@ -492,10 +500,10 @@ if [ "$RAT_MODE" = "WCDMA" ]; then
     _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-rat.json"
     _ssh_out="$TMP_DIR/ssh_rat_set.txt"
     printf '%s\n' '{"method":"set-radio-pref","params":{"iccid":"'"$ICCID"'","mode":"5gnr,lte"}}' > "$_tmpfile"
-    _ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_tmpfile" || true
+    _ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || true
     RESULT=$(cat "$_ssh_out")
     rm -f "$_tmpfile" "$_ssh_out"
-    if echo "$RESULT" | grep -q '"result":{}'; then
+    if wwan_result_empty "$RESULT"; then
         log "SUCCESS: RAT mode reconfiguration triggered"
     else
         log "WARNING: RAT mode reconfiguration attempted but unexpected response: $RESULT"
@@ -505,7 +513,7 @@ if [ "$RAT_MODE" = "WCDMA" ]; then
     _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-rat-st2.json"
     _ssh_out="$TMP_DIR/ssh_rat_st2.txt"
     printf '%s\n' '{"method":"get-radio-status"}' > "$_tmpfile"
-    _ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_tmpfile" || true
+    _ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || true
     RAT_STATUS=$(cat "$_ssh_out")
     rm -f "$_tmpfile" "$_ssh_out"
     RAT_MODE=$(printf '%s' "$RAT_STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('result',{}).get('rat-mode-active',''))" 2>/dev/null) || true
@@ -517,7 +525,7 @@ if [ "$RAT_MODE" = "WCDMA" ]; then
     _ssh_out="$TMP_DIR/ssh_get2.txt"
     _get_radio_pref "$_ssh_out" "get2" || \
         { rm -f "$_ssh_out"; die "get-radio-pref failed"; }
-    CURRENT=$(cat "$_ssh_out")
+    CURRENT=$(tr -d '\r\n\t' < "$_ssh_out")
     rm -f "$_ssh_out"
     if [ -z "$CURRENT" ]; then
         log "WARNING: uiwwand-ctl returned empty after WCDMA recovery — modem still initializing, cron will retry"
@@ -589,12 +597,12 @@ PAYLOAD=$(printf \
 _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N).json"
 _ssh_out="$TMP_DIR/ssh_set.txt"
 printf '%s\n' "$PAYLOAD" > "$_tmpfile"
-_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" < "$_tmpfile" || \
+_ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || \
     { rm -f "$_tmpfile" "$_ssh_out"; die "set-radio-pref command failed"; }
 RESULT=$(cat "$_ssh_out")
 rm -f "$_tmpfile" "$_ssh_out"
 
-if echo "$RESULT" | grep -q '"result":{}'; then
+if wwan_result_empty "$RESULT"; then
     log "SUCCESS: Band configuration applied"
 else
     die "Unexpected response from set-radio-pref: $RESULT"

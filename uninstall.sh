@@ -48,8 +48,11 @@ if [ -f "$CONFIG" ] && [ -f "$SSH_KEY" ] && [ -f "$KNOWN_HOSTS" ]; then
                 -o StrictHostKeyChecking=yes \
                 -o UserKnownHostsFile="$KNOWN_HOSTS" \
                 "${SSH_USER}@${U5G_IP}" \
-                "grep -vxFf - ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp \
-                 && mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys" \
+                'k=$(cat); [ -n "$k" ] || exit 1
+                 for f in ~/.ssh/authorized_keys /etc/dropbear/authorized_keys; do
+                     [ -f "$f" ] || continue
+                     grep -vF "$k" "$f" > "$f.tmp"; cat "$f.tmp" > "$f"; rm -f "$f.tmp"
+                 done' \
                 < "$_TMP" 2>/dev/null && echo "SSH key removed from U5G-Max" || \
                 echo "Warning: could not remove key from U5G-Max (offline?)"
             rm -f "$_TMP"

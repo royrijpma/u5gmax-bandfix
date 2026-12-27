@@ -4,26 +4,27 @@
 # Where UniFi keeps the modem IP and the device SSH credentials:
 #   - Older UniFi Network: MongoDB on localhost:27117, database "ace"
 #     (db.device {model:/^UMBBE/}.ip, db.setting {key:"mgmt"}.x_ssh_username / x_ssh_password). VERIFIED.
-#   - Newer UniFi Network (e.g. UCG Fiber, java started with -Dunifi.active.db.mode=postgresql): PostgreSQL.
-#     Measured on one UCG Fiber: PostgreSQL 14 listens on 127.0.0.1/::1, ports 5432 and 5434 (cluster "14/apps"
-#     on 5434). WHICH port/database/user holds the Network schema, and what that schema looks like, is NOT KNOWN.
-#     Everything PostgreSQL-specific below is therefore configurable, and the default queries are UNVERIFIED
-#     guesses that assume table/column names mirror the MongoDB collection/field names.
-#     Run `u5gmax-bandfix dbinfo` to see ports, processes, databases and tables.
+#   - Newer UniFi Network (java started with -Dunifi.active.db.mode=postgresql): PostgreSQL cluster "apps" on
+#     port 5434, database "unifi-network", schema "config": config.device (model, ip, last_seen) and
+#     config.setting (key, JSONB dynamic_part). Read as OS user postgres over the unix socket.
+#     Reported working by volkermauel in pull request #6 on a UDM Pro Max (UniFi OS 6.0.17/6.0.19, Network
+#     10.6.109). These are the defaults; everything can be overridden in the config.
+#     `u5gmax-bandfix dbinfo` shows ports, processes, databases and tables when a lookup fails.
 #
 # Config variables (all optional, set them in /data/u5gmax-bandfix/config):
-#   DB_BACKEND=auto|mongo|postgres|none   default auto: MongoDB when it answers, else PostgreSQL
+#   DB_BACKEND=auto|mongo|postgres|none   default auto: PostgreSQL when the Network process runs in
+#               postgresql mode, else MongoDB when it answers, else PostgreSQL
 #   MONGO_HOST=localhost  MONGO_PORT=27117  MONGO_DB=ace
 #   PG_HOST     empty = psql default (unix socket); e.g. 127.0.0.1
-#   PG_PORT     REQUIRED for PostgreSQL (candidates on UCG Fiber: 5432, 5434)
-#   PG_DB       REQUIRED for PostgreSQL
+#   PG_PORT     default 5434
+#   PG_DB       default unifi-network
 #   PG_USER     database user (psql -U) — or:
-#   PG_OS_USER  run psql as this OS user over the unix socket (peer auth), e.g. postgres. One of the two is REQUIRED.
+#   PG_OS_USER  run psql as this OS user over the unix socket (peer auth), default postgres when PG_USER is not set
 #   PG_PASSWORD optional; handed to psql via the PGPASSWORD environment variable, never on a command line or in a log
 #   PSQL_BIN    default: psql in PATH, else /usr/lib/postgresql/*/bin/psql
 #   PG_PORT_CANDIDATES  ports dbinfo probes (default "5432 5434")
 #   PG_QUERY_MODEM_IP / PG_QUERY_SSH_USER / PG_QUERY_SSH_PASS / PG_QUERY_DEVICE_DUMP
-#               replace the UNVERIFIED default queries once the real schema is known
+#               replace the default queries (each returns one value on the first line)
 #   MODEM_MAC / MODEM_WAN_IFACE  for the neighbour-table fallback (see neigh_find_modem_ip)
 #
 # Return codes of db_get_* functions:
@@ -37,14 +38,13 @@
 # `timeout` and signal-based timeouts are not reliable in the UCG Fiber cron environment.
 
 DB_RESULT=""; DB_ERROR=""; DB_BACKEND_USED=""; DB_SSH_USER=""; DB_SSH_PASS=""
-DB_QUERY_UNVERIFIED=0
 _DB_DETECTED=""; _DB_OUT=""; _DB_ERRTXT=""
 
-# UNVERIFIED default PostgreSQL queries: guesses, nobody has checked them against a real UniFi PostgreSQL schema.
-_DB_PG_DEFAULT_MODEM_IP="SELECT ip FROM device WHERE model LIKE 'UMBBE%' LIMIT 1"
-_DB_PG_DEFAULT_SSH_USER="SELECT x_ssh_username FROM setting WHERE key = 'mgmt' LIMIT 1"
-_DB_PG_DEFAULT_SSH_PASS="SELECT x_ssh_password FROM setting WHERE key = 'mgmt' LIMIT 1"
-_DB_PG_DEFAULT_DEVICE_DUMP="SELECT row_to_json(d) FROM device d WHERE model LIKE 'UMBBE%' LIMIT 1"
+# Default PostgreSQL queries (schema: see the header)
+_DB_PG_DEFAULT_MODEM_IP="SELECT ip FROM config.device WHERE model LIKE 'UMBBE%' AND ip IS NOT NULL ORDER BY last_seen DESC NULLS LAST LIMIT 1"
+_DB_PG_DEFAULT_SSH_USER="SELECT dynamic_part->>'x_ssh_username' FROM config.setting WHERE key = 'mgmt' LIMIT 1"
+_DB_PG_DEFAULT_SSH_PASS="SELECT dynamic_part->>'x_ssh_password' FROM config.setting WHERE key = 'mgmt' LIMIT 1"
+_DB_PG_DEFAULT_DEVICE_DUMP="SELECT row_to_json(d) FROM config.device d WHERE model LIKE 'UMBBE%' LIMIT 1"
 
 _db_tmpdir() {
     local _d="${TMP_DIR:-${DATA_DIR:-/data/u5gmax-bandfix}/tmp}"
@@ -64,7 +64,7 @@ _db_bg() {
     : > "$_out"; : > "$_err"
     "$@" < /dev/null > "$_out" 2> "$_err" &
     local _pid=$!
-    ( sleep "$_t" && kill -9 "$_pid" 2>/dev/null ) &
+    ( sleep "$_t" && kill -9 "$_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kpid=$!
     { wait "$_pid" 2>/dev/null; } || _rc=$?
     kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true
@@ -76,7 +76,7 @@ _db_port_open() {
     local _h="$1" _p="$2" _rc=0
     ( exec 3<>"/dev/tcp/$_h/$_p" ) 2>/dev/null &
     local _pid=$!
-    ( sleep 5 && kill -9 "$_pid" 2>/dev/null ) &
+    ( sleep 5 && kill -9 "$_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kpid=$!
     { wait "$_pid" 2>/dev/null; } || _rc=$?
     kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true
@@ -97,13 +97,20 @@ _db_psql_bin() {
     return 1
 }
 
-# Names of the required PostgreSQL settings that are missing (empty output = complete)
-_db_pg_missing() {
-    local _m=""
-    [ -n "${PG_PORT:-}" ] || _m="$_m PG_PORT"
-    [ -n "${PG_DB:-}" ] || _m="$_m PG_DB"
-    if [ -z "${PG_USER:-}" ] && [ -z "${PG_OS_USER:-}" ]; then _m="$_m PG_USER(or PG_OS_USER)"; fi
-    printf '%s' "${_m# }"
+# Fill in the PostgreSQL connection settings the config leaves empty
+_db_pg_defaults() {
+    PG_PORT="${PG_PORT:-5434}"
+    PG_DB="${PG_DB:-unifi-network}"
+    if [ -z "${PG_USER:-}" ] && [ -z "${PG_OS_USER:-}" ]; then PG_OS_USER="postgres"; fi
+}
+
+# Does the running Network process say it uses PostgreSQL? (mongod can still run briefly during updates,
+# with old data in it, so this goes before the MongoDB check)
+_db_unifi_in_pg_mode() {
+    local _args
+    _args=$(ps -eo args 2>/dev/null) || return 1
+    case "$_args" in *-Dunifi.active.db.mode=postgresql*) return 0 ;; esac
+    return 1
 }
 
 # Is MongoDB usable? Fast path: port open. Then a real ping, because /dev/tcp may be missing in some bash builds.
@@ -122,7 +129,7 @@ _db_mongo_available() {
 db_detect_backend() {
     DB_ERROR=""
     if [ -n "$_DB_DETECTED" ]; then DB_BACKEND_USED="$_DB_DETECTED"; return 0; fi
-    local _mode="${DB_BACKEND:-auto}" _miss _mongo_note=""
+    local _mode="${DB_BACKEND:-auto}" _mongo_note=""
     case "$_mode" in
         none)
             DB_BACKEND_USED="none"; DB_ERROR="database lookups disabled (DB_BACKEND=none)"; return 2 ;;
@@ -133,20 +140,17 @@ db_detect_backend() {
             _DB_DETECTED="mongo"; DB_BACKEND_USED="mongo"; return 0 ;;
         postgres|postgresql) ;;
         *)
-            if _db_mongo_available; then _DB_DETECTED="mongo"; DB_BACKEND_USED="mongo"; return 0; fi
-            if command -v mongo >/dev/null 2>&1; then
+            if _db_unifi_in_pg_mode; then
+                _mongo_note="UniFi Network runs in postgresql mode"
+            elif _db_mongo_available; then _DB_DETECTED="mongo"; DB_BACKEND_USED="mongo"; return 0
+            elif command -v mongo >/dev/null 2>&1; then
                 _mongo_note="MongoDB not reachable on ${MONGO_HOST:-localhost}:${MONGO_PORT:-27117}"
             else
                 _mongo_note="no mongo client"
             fi ;;
     esac
     # PostgreSQL
-    _miss=$(_db_pg_missing)
-    if [ -n "$_miss" ]; then
-        DB_BACKEND_USED="none"
-        DB_ERROR="${_mongo_note:+$_mongo_note; }PostgreSQL not configured (missing in config: $_miss) — run 'u5gmax-bandfix dbinfo'"
-        return 2
-    fi
+    _db_pg_defaults
     if ! _db_psql_bin >/dev/null; then
         DB_BACKEND_USED="none"
         DB_ERROR="${_mongo_note:+$_mongo_note; }no psql client found (set PSQL_BIN in config)"
@@ -200,7 +204,7 @@ _db_as_user() {
     exec su -s /bin/sh "$_u" -c "$_cmd"
 }
 
-# _db_pg_query <sql> — sets _DB_OUT (first line); returns 0 or 3 (DB_ERROR)
+# _db_pg_query <sql> — sets _DB_OUT (first line); returns 0, 2 (no connection) or 3 (query failed); DB_ERROR
 _db_pg_query() {
     local _sql="$1" _t _out _err _rc=0
     _t=$(_db_tmpdir); _out="$_t/db_out_$$_$RANDOM.txt"; _err="$_t/db_err_$$_$RANDOM.txt"
@@ -208,9 +212,11 @@ _db_pg_query() {
     _DB_OUT=$(head -n 1 "$_out" | tr -d '\r')
     _DB_ERRTXT=$(head -n 2 "$_err" | tr -cd '[:print:] ' | head -c 200)
     rm -f "$_out" "$_err"
-    local _hint=""
-    [ "$DB_QUERY_UNVERIFIED" = 1 ] && _hint=" (unverified default query, schema unknown — run 'u5gmax-bandfix dbinfo' and set PG_QUERY_* in config)"
+    local _hint=" — see 'u5gmax-bandfix dbinfo'"
     if [ "$_rc" -eq 137 ]; then DB_ERROR="PostgreSQL query timed out (30s)$_hint"; return 3; fi
+    if [ "$_rc" -eq 2 ]; then      # psql exit status 2 = no connection to the server
+        DB_ERROR="PostgreSQL not reachable (port $PG_PORT, db $PG_DB)${_DB_ERRTXT:+: $_DB_ERRTXT}"; return 2
+    fi
     if [ "$_rc" -ne 0 ]; then DB_ERROR="PostgreSQL query failed (rc=$_rc)${_DB_ERRTXT:+: $_DB_ERRTXT}$_hint"; return 3; fi
     return 0
 }
@@ -225,8 +231,7 @@ db_get_modem_ip() {
             _db_mongo_eval 'var d=db.device.findOne({model:/^UMBBE/}); print(d ? d.ip : "null")' || _rc=$?
             ;;
         postgres)
-            if [ -n "${PG_QUERY_MODEM_IP:-}" ]; then DB_QUERY_UNVERIFIED=0; _q="$PG_QUERY_MODEM_IP"
-            else DB_QUERY_UNVERIFIED=1; _q="$_DB_PG_DEFAULT_MODEM_IP"; fi
+            _q="${PG_QUERY_MODEM_IP:-$_DB_PG_DEFAULT_MODEM_IP}"
             _db_pg_query "$_q" || _rc=$?
             ;;
     esac
@@ -259,13 +264,11 @@ db_get_ssh_creds() {
             _p="$_DB_OUT"
             ;;
         postgres)
-            if [ -n "${PG_QUERY_SSH_USER:-}" ]; then DB_QUERY_UNVERIFIED=0; _q="$PG_QUERY_SSH_USER"
-            else DB_QUERY_UNVERIFIED=1; _q="$_DB_PG_DEFAULT_SSH_USER"; fi
+            _q="${PG_QUERY_SSH_USER:-$_DB_PG_DEFAULT_SSH_USER}"
             _db_pg_query "$_q" || _rc=$?
             [ "$_rc" -eq 0 ] || return "$_rc"
             _u="$_DB_OUT"
-            if [ -n "${PG_QUERY_SSH_PASS:-}" ]; then DB_QUERY_UNVERIFIED=0; _q="$PG_QUERY_SSH_PASS"
-            else DB_QUERY_UNVERIFIED=1; _q="$_DB_PG_DEFAULT_SSH_PASS"; fi
+            _q="${PG_QUERY_SSH_PASS:-$_DB_PG_DEFAULT_SSH_PASS}"
             _db_pg_query "$_q" || _rc=$?
             [ "$_rc" -eq 0 ] || return "$_rc"
             _p="$_DB_OUT"
@@ -292,8 +295,7 @@ db_dump_modem_device() {
     if [ "$DB_BACKEND_USED" = "mongo" ]; then
         _db_bg 30 "$_out" "$_err" mongo --quiet "$(_db_mongo_target)" --eval 'printjson(db.device.findOne({model:/^UMBBE/}))' || _rc=$?
     else
-        if [ -n "${PG_QUERY_DEVICE_DUMP:-}" ]; then _q="$PG_QUERY_DEVICE_DUMP"
-        else _q="$_DB_PG_DEFAULT_DEVICE_DUMP"; printf '(unverified default PostgreSQL query)\n'; fi
+        _q="${PG_QUERY_DEVICE_DUMP:-$_DB_PG_DEFAULT_DEVICE_DUMP}"
         _db_bg 30 "$_out" "$_err" _db_psql_exec -d "$PG_DB" -c "$_q" || _rc=$?
     fi
     cat "$_out" "$_err"
@@ -313,6 +315,40 @@ db_status_line() {
     else
         printf 'unavailable'
     fi
+}
+
+# ── Modem command and SSH key (shared, not database-related) ──────────────────
+# WWAN_CTL — remote command for the modem: reads one JSON request on stdin, prints the JSON reply.
+# Uses uiwwand-ctl. When that gives no "result" and the modem has ubus, the same request goes through
+# `ubus call uiwwand call`: on firmware 8.0.4.19980 uiwwand-ctl was reported to answer nothing (pull request #6).
+# ubus pretty-prints its reply over several lines, so compare results with wwan_result_empty, not with a literal.
+# shellcheck disable=SC2016  # expands on the modem, not here
+WWAN_CTL='p=$(cat); r=$(printf "%s\n" "$p" | uiwwand-ctl 2>/dev/null); case "$r" in *\"result\"*) ;; *) if command -v ubus >/dev/null 2>&1; then u=$(ubus call uiwwand call "$p" 2>/dev/null); [ -n "$u" ] && r=$u; fi ;; esac; printf "%s\n" "$r"'
+
+# wwan_result_empty <json> — is this {"result":{}}, the success reply of a set method?
+wwan_result_empty() {
+    [ "$(printf '%s' "$1" | tr -d '[:space:]')" = '{"result":{}}' ]
+}
+
+# modem_install_dropbear_key <password file> <user@ip> — call after ssh-copy-id succeeded.
+# Firmware 8.x dropbear reads /etc/dropbear/authorized_keys instead of ~/.ssh/authorized_keys (pull request #6).
+# Does nothing when the key already works. Needs SSH_KEY and KNOWN_HOSTS. Returns 0 when key login works.
+modem_install_dropbear_key() {
+    local _pf="$1" _target="$2" _t _out _err _pub _try
+    _t=$(_db_tmpdir); _out="$_t/db_key_$$_$RANDOM.txt"; _err="$_t/db_keyerr_$$_$RANDOM.txt"
+    _pub=$(cut -d' ' -f1,2 "$SSH_KEY.pub")
+    for _try in 1 2; do
+        if _db_bg 20 "$_out" "$_err" ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" "$_target" "exit 0"; then
+            rm -f "$_out" "$_err"; return 0
+        fi
+        [ "$_try" -eq 2 ] && break
+        _db_bg 20 "$_out" "$_err" sshpass -f "$_pf" ssh -o PubkeyAuthentication=no -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" "$_target" \
+            "mkdir -p /etc/dropbear && printf '%s\n' '$_pub' >> /etc/dropbear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys" || true
+    done
+    rm -f "$_out" "$_err"
+    return 1
 }
 
 # ── Neighbour-table fallback (UNVERIFIED: works without the database) ─────────
@@ -432,15 +468,16 @@ db_info() {
 
 _db_info_body() {
     local _p _d _dbs _bin _f
+    _db_pg_defaults
     printf '== u5gmax-bandfix database info (read-only) ==\n\n'
     printf -- '-- config\n'
     printf '  DB_BACKEND=%s  MONGO=%s\n' "${DB_BACKEND:-auto}" "$(_db_mongo_target)"
     printf '  PG_HOST=%s PG_PORT=%s PG_DB=%s PG_USER=%s PG_OS_USER=%s PG_PASSWORD=%s\n' \
         "${PG_HOST:-(socket)}" "${PG_PORT:-(unset)}" "${PG_DB:-(unset)}" "${PG_USER:-(unset)}" \
         "${PG_OS_USER:-(unset)}" "$([ -n "${PG_PASSWORD:-}" ] && echo '(set)' || echo '(unset)')"
-    printf '  PG_QUERY_MODEM_IP=%s\n' "${PG_QUERY_MODEM_IP:-(unset: unverified default)}"
-    printf '  PG_QUERY_SSH_USER=%s\n' "${PG_QUERY_SSH_USER:-(unset: unverified default)}"
-    printf '  PG_QUERY_SSH_PASS=%s\n' "${PG_QUERY_SSH_PASS:-(unset: unverified default)}"
+    printf '  PG_QUERY_MODEM_IP=%s\n' "${PG_QUERY_MODEM_IP:-(default)}"
+    printf '  PG_QUERY_SSH_USER=%s\n' "${PG_QUERY_SSH_USER:-(default)}"
+    printf '  PG_QUERY_SSH_PASS=%s\n' "${PG_QUERY_SSH_PASS:-(default)}"
     printf '  MODEM_MAC=%s MODEM_WAN_IFACE=%s learned=%s\n' "${MODEM_MAC:-(unset)}" "${MODEM_WAN_IFACE:-(unset)}" \
         "$(cat "$(_neigh_file)" 2>/dev/null || echo '(none)')"
 
@@ -510,8 +547,7 @@ _db_info_body() {
     printf '\n-- lookups with the current config\n'
     db_reset
     if db_get_modem_ip; then
-        printf '  modem IP: %s (via %s%s)\n' "$DB_RESULT" "$DB_BACKEND_USED" \
-            "$([ "$DB_BACKEND_USED" = postgres ] && [ "$DB_QUERY_UNVERIFIED" = 1 ] && echo ', unverified default query')"
+        printf '  modem IP: %s (via %s)\n' "$DB_RESULT" "$DB_BACKEND_USED"
     else
         printf '  modem IP: failed — %s\n' "$DB_ERROR"
     fi
@@ -529,5 +565,5 @@ _db_info_body() {
     printf '  neighbours (ip neigh, IPv4):\n'
     ip -4 neigh show 2>/dev/null | grep -vE 'FAILED|INCOMPLETE' | head -n 15 | sed 's/^/    /'
 
-    printf '\nShare this output (check it first) so we can fill in PG_PORT / PG_DB / PG_USER and the real queries.\n'
+    printf '\nIf a lookup failed: share this output (check it first) so we can find the right PG_* settings.\n'
 }

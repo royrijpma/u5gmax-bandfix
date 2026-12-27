@@ -41,9 +41,12 @@ fi
 # --- Get modem IP (cached by band-fix.sh; the UniFi database is only asked when there is no cache) ---
 U5G_IP=""
 [ -f "$DATA_DIR/last_ip.txt" ] && U5G_IP=$(tr -d '\r\n' < "$DATA_DIR/last_ip.txt")
-if [ -z "$U5G_IP" ] && [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
+WWAN_CTL="uiwwand-ctl"
+if [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
     # shellcheck source=u5gmax-db.sh
     . "$DATA_DIR/u5gmax-db.sh"
+fi
+if [ -z "$U5G_IP" ] && [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
     if db_get_modem_ip; then
         U5G_IP="$DB_RESULT"
     else
@@ -64,7 +67,7 @@ _ssh_bg() {
     : > "$_out"
     ssh "$@" < "$_in" > "$_out" 2>/dev/null &
     local _pid=$!
-    ( sleep 20 && kill -9 "$_pid" 2>/dev/null ) &
+    ( sleep 20 && kill -9 "$_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local _kpid=$!
     { wait "$_pid" 2>/dev/null; } || _rc=$?
     kill "$_kpid" 2>/dev/null; wait "$_kpid" 2>/dev/null || true
@@ -76,14 +79,14 @@ _ssh_bg() {
 log "Sending reboot command to U5G-Max at $U5G_IP..."
 _rout="$TMP_DIR/reboot-out.txt"
 
-# Try uiwwand-ctl {"method":"reboot"} first
-printf '{"method":"reboot"}\n' | _ssh_bg "$_rout" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "uiwwand-ctl" || true
+# Try the {"method":"reboot"} modem command first
+printf '{"method":"reboot"}\n' | _ssh_bg "$_rout" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" || true
 _resp=$(cat "$_rout" 2>/dev/null || echo "")
 
 if printf '%s' "$_resp" | grep -q '"result"'; then
-    log "Reboot command accepted via uiwwand-ctl"
+    log "Reboot command accepted by the modem"
 else
-    log "uiwwand-ctl reboot failed (response: ${_resp:-empty}) — trying SSH reboot..."
+    log "Modem reboot command failed (response: ${_resp:-empty}) — trying SSH reboot..."
     printf '' | _ssh_bg "$_rout" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "reboot" || true
     log "SSH reboot command sent"
 fi
