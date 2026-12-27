@@ -117,7 +117,7 @@ while [ "$_elapsed" -lt 600 ]; do
 done
 
 if [ "$_online" -eq 0 ]; then
-    log "WARNING: U5G-Max did not come back online within 15 min — band-fix will run at next hourly cron (:05)"
+    log "WARNING: U5G-Max did not come back online within 15 min — band-fix will run at the next cron check"
     exit 0
 fi
 

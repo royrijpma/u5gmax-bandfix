@@ -48,11 +48,13 @@ ISPs that offer FWA (Fixed Wireless Access) over 5G publish a hardware specifica
 
 | Radio | Required active bands | Must be disabled |
 |-------|----------------------|-----------------|
-| LTE (FDD) | B1, B3, B7, B8, B28 | B20, B38 |
+| LTE (FDD) | B1, B3, B7, B8, B20, B28 | B38 |
 | NR5G SA/NSA (FDD) | n1, n28 | n3, n7, n8, n20, n38 |
 | NR5G SA/NSA (TDD) | n78 | — |
 
 *Source: [Free Mobile France spectrum allocation](https://www.spectrum-tracker.com/France/Free-Mobile) (ARCEP licensed bands). No official FWA hardware spec document published by Free Mobile.*
+
+*B20 is used in less populated areas, where the French operators share one network: [RAN sharing in France](https://lafibre.info/4g/20-mhz-en-800-mhz-en-zb/msg1102790/#msg1102790).*
 
 ### Custom
 
@@ -62,13 +64,13 @@ For any ISP/country not covered above, pick "Custom" during install (or via "Swi
 
 ## WCDMA Recovery
 
-Sometimes the U5G-Max gets stuck on 3G (WCDMA/UMTS) even when 4G/5G coverage is available. This happens after reboots or when the controller pushes a config reset that disrupts the active radio mode. u5gmax-bandfix detects this automatically via `get-radio-status` on every run. If WCDMA is detected, it sends a mode override (`5gnr,lte`) to kick the modem back to 4G/5G, waits 60 seconds for reregistration, then checks if it succeeded. If the modem is still on WCDMA after 60s, the band fix is skipped for that run and the cron will retry the next hour — this prevents hammering the modem with repeated resets. The event is logged as `"WCDMA detected — forcing reregistration"` in the log file.
+Sometimes the U5G-Max gets stuck on 3G (WCDMA/UMTS) even when 4G/5G coverage is available. This happens after reboots or when the controller pushes a config reset that disrupts the active radio mode. u5gmax-bandfix detects this automatically via `get-radio-status` on every run. If WCDMA is detected, it sends a mode override (`5gnr,lte`) to kick the modem back to 4G/5G, waits 60 seconds for reregistration, then checks if it succeeded. If the modem is still on WCDMA after 60s, the band fix is skipped for that run and the cron tries again after an hour — this prevents hammering the modem with repeated resets. The event is logged as `"WCDMA detected — forcing reregistration"` in the log file.
 
 ## How it Works
 
-u5gmax-bandfix runs as a cron job **on the Cloud Gateway** (not on the modem). Every hour it:
+u5gmax-bandfix runs as a cron job **on the Cloud Gateway** (not on the modem). Every 5 minutes it:
 
-1. Looks up the current U5G-Max IP in the UniFi MongoDB database (the IP is a dynamic public 5G WAN address that changes on reboot)
+1. Looks up the current U5G-Max IP in the UniFi database (MongoDB or PostgreSQL; the IP is a dynamic public 5G WAN address that changes on reboot)
 2. Connects over SSH using a persistent key pair stored in `/data/`
 3. Reads the current band config via `uiwwand-ctl`
 4. Compares it against the ISP profile spec stored in config
@@ -80,7 +82,7 @@ Cloud Gateway (/data/ persistent)
 │
 ├── id_ed25519         SSH private key
 ├── config             SSH user, ICCID, ISP profile + bands
-├── band-fix.sh        Runs hourly via cron
+├── band-fix.sh        Runs every 5 minutes via cron
 └── band-fix.log       Audit log
          │
          │ SSH (key-based, no password)
@@ -89,6 +91,8 @@ U5G-Max (any UMBBE* model — auto-detected)
 │
 └── uiwwand-ctl        Band configuration tool
 ```
+
+You can change the interval with `CHECK_INTERVAL_MIN` in `/data/u5gmax-bandfix/config` (1-59 minutes, or `60` for once an hour); it applies from the next check. If a fix does not work, the script waits an hour before it tries again, so the modem is not reset over and over.
 
 The ICCID of the active SIM is required by `uiwwand-ctl set-radio-pref`. It's read live from the modem on every run and cached in config as a fallback.
 
@@ -124,7 +128,7 @@ Run as root on the Cloud Gateway. The installer will:
 5. Copy the public key to the U5G-Max (uses the MongoDB password — one time only)
 6. Read the SIM ICCID from the modem and cache it
 7. Install `/data/u5gmax-bandfix/band-fix.sh`
-8. Create `/etc/cron.d/u5gmax-bandfix` (runs hourly)
+8. Create `/etc/cron.d/u5gmax-bandfix` (runs every 5 minutes)
 9. Apply the fix immediately and show the result
 
 ### Local install (from cloned repo)
@@ -145,7 +149,7 @@ After installation, type `u5gmax-bandfix` in the shell to open the interactive m
 ║   Odido NL — UniFi U5G-Max                   ║
 ╠══════════════════════════════════════════════╣
   U5G-Max IP:  178.x.x.x
-  Cron:        active (hourly at :05)
+  Cron:        active (every 5 min)
   Last run:    2026-06-24 09:05:01
   Result:      ✓ Odido NL-compliant
 ╠══════════════════════════════════════════════╣

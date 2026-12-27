@@ -21,10 +21,19 @@ strip_nonprintable() {
     printf '%s' "$1" | tr -cd '[:print:]'
 }
 
+# Routine progress lines. Under cron they are held back and only written when the run logs something else, so a
+# check that finds everything in order leaves one line in the log instead of eight.
+STEP_LINES=""
+log_step() {
+    if [ -t 1 ]; then log "$@"; return; fi
+    STEP_LINES="${STEP_LINES}[$(date '+%Y-%m-%d %H:%M:%S')] $(strip_nonprintable "$*")"$'\n'
+}
+
 log() {
     local msg line
     msg=$(strip_nonprintable "$*")
     line="$(printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg")"
+    if [ -n "$STEP_LINES" ]; then printf '%s' "$STEP_LINES" >> "$LOG_FILE"; STEP_LINES=""; fi
     printf '%s\n' "$line" >> "$LOG_FILE"
     [ -t 1 ] && printf '%s\n' "$line" || true
 }
@@ -69,6 +78,7 @@ else
     db_get_ssh_creds()     { db_get_modem_ip; }
     neigh_find_modem_ip()  { DB_ERROR="u5gmax-db.sh missing"; return 2; }
     modem_install_dropbear_key() { return 0; }
+    cron_apply() { return 1; }
     wwan_result_empty() { printf '%s' "$1" | grep -q '"result":{}'; }
     WWAN_CTL="uiwwand-ctl"
     neigh_remember_modem() { return 0; }
@@ -253,6 +263,8 @@ _reinstall_key() {
     rm -f "$_pf"
 
     log "SSH key reinstalled on $_ip"
+    # The modem has rebooted: an earlier failed attempt says nothing about it now
+    rm -f "$FIX_STAMP" "$WCDMA_STAMP"
     return 0
 }
 
@@ -283,6 +295,15 @@ source "$CONFIG"
 : "${SSH_USER:?CONFIG missing SSH_USER}"
 validate_ssh_user "$SSH_USER"
 
+# Keep the cron job in line with CHECK_INTERVAL_MIN (also moves older hourly installs to the current default)
+if cron_apply; then log "Cron schedule updated (check every ${CHECK_INTERVAL_MIN:-5} min)"; fi
+
+# Frequent checks must not mean frequent radio resets: when a fix did not work, cron tries again after an hour.
+# A run by hand always tries.
+FIX_STAMP="$DATA_DIR/.fix_failed"
+WCDMA_STAMP="$DATA_DIR/.wcdma_reset"
+_recent() { [ ! -t 1 ] && [ -n "$(find "$1" -maxdepth 0 -mmin -55 2>/dev/null)" ]; }
+
 # ISP profile — PROFILE is authoritative. Band lists for the *built-in* profiles
 # are always derived here, never trusted from a persisted config value, so a
 # version update propagates new band specs without requiring a manual "switch
@@ -300,7 +321,7 @@ case "$PROFILE" in
     freemobile)
         PROFILE_NAME="Free Mobile FR"
         MODEM_MODEL="UMBBE631"
-        LTE_REQUIRED="1,3,7,8,28"
+        LTE_REQUIRED="1,3,7,8,20,28"
         NR5G_SA_REQUIRED="1,28,78"
         NR5G_NSA_REQUIRED="1,28,78"
         ;;
@@ -331,7 +352,7 @@ LAST_IP=""
 U5G_IP=""
 if printf '%s' "$LAST_IP" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' 2>/dev/null; then
     U5G_IP="$LAST_IP"
-    log "U5G-Max IP (cached): $U5G_IP"
+    log_step "U5G-Max IP (cached): $U5G_IP"
 else
     log "No cached IP — asking the UniFi database..."
     _drc=0; db_get_modem_ip || _drc=$?
@@ -368,7 +389,7 @@ _report_ssh_failure() {
     fi
 }
 
-log "Checking SSH connectivity..."
+log_step "Checking SSH connectivity..."
 _chk="$TMP_DIR/ssh_chk.txt"
 if ! _ssh_bg "$_chk" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "exit 0"; then
     log "SSH failed at $U5G_IP — asking the UniFi database for an updated IP (up to 5 attempts)..."
@@ -447,7 +468,7 @@ fi
 neigh_remember_modem "$U5G_IP" || true
 
 # --- Fetch ICCID live from modem (not from static config — survives SIM swaps) ---
-log "Reading ICCID from modem..."
+log_step "Reading ICCID from modem..."
 _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-sim.json"
 _ssh_out="$TMP_DIR/ssh_sim.txt"
 printf '%s\n' '{"method":"get-sim-state"}' > "$_tmpfile"
@@ -466,7 +487,7 @@ ICCID=$(strip_nonprintable "$ICCID")
 if ! printf '%s' "$ICCID" | grep -qE '^[0-9]{18,20}$'; then
     die "Invalid ICCID: '$ICCID'"
 fi
-log "ICCID: $ICCID"
+log_step "ICCID: $ICCID"
 
 if [ "${ICCID_CACHE:-}" != "$ICCID" ]; then
     if grep -q "^ICCID_CACHE=" "$CONFIG" 2>/dev/null; then
@@ -477,7 +498,7 @@ if [ "${ICCID_CACHE:-}" != "$ICCID" ]; then
 fi
 
 # --- Fetch current band configuration ---
-log "Fetching current band config..."
+log_step "Fetching current band config..."
 _ssh_out="$TMP_DIR/ssh_get.txt"
 _get_radio_pref "$_ssh_out" "get" || \
     { rm -f "$_ssh_out"; die "get-radio-pref failed"; }
@@ -488,7 +509,7 @@ if [ -z "$CURRENT" ]; then
     log "WARNING: uiwwand-ctl returned empty response — modem still initializing, cron will retry"
     exit 0
 fi
-log "Current: $CURRENT"
+log_step "Current: $CURRENT"
 
 # --- Fetch current RAT mode ---
 _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-rat-st.json"
@@ -501,6 +522,11 @@ RAT_MODE=$(printf '%s' "$RAT_STATUS" | python3 -c "import json,sys; d=json.load(
 RAT_MODE=$(strip_nonprintable "$RAT_MODE")
 
 if [ "$RAT_MODE" = "WCDMA" ]; then
+    if _recent "$WCDMA_STAMP"; then
+        log "WARNING: WCDMA - modem still on 3G after a reset less than an hour ago, waiting before trying again"
+        exit 0
+    fi
+    : > "$WCDMA_STAMP"
     log "WARNING: WCDMA detected — modem stuck on 3G, forcing reregistration to 4G/5G"
     _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-rat.json"
     _ssh_out="$TMP_DIR/ssh_rat_set.txt"
@@ -583,8 +609,15 @@ PYEOF
 
 MISMATCHES=$(check_compliance "$CURRENT")
 if [ -z "$MISMATCHES" ]; then
+    STEP_LINES=""
+    rm -f "$FIX_STAMP"
     log "OK: Band configuration matches ${PROFILE_NAME} spec — nothing to do"
     exit 0
+fi
+
+if _recent "$FIX_STAMP"; then
+    log "ERROR: Bands are still wrong after a failed fix less than an hour ago, waiting before trying again"
+    exit 1
 fi
 
 log "Non-compliant configuration detected:"
@@ -594,6 +627,7 @@ done <<< "$MISMATCHES"
 
 # --- Apply band fix ---
 log "Applying ${PROFILE_NAME}-spec band configuration..."
+: > "$FIX_STAMP"   # removed again when the bands are verified
 
 PAYLOAD=$(printf \
     '{"method":"set-radio-pref","params":{"iccid":"%s","mode":"5gnr,lte","lte_band":"%s","nr5g_sa_band":"%s","nr5g_nsa_band":"%s"}}' \
@@ -645,5 +679,6 @@ if [ -n "$REMAINING" ]; then
     die "Fix applied but config still non-compliant:$REMAINING"
 fi
 
+rm -f "$FIX_STAMP"
 log "VERIFIED: ${PROFILE_NAME}-compliant band configuration confirmed"
 log "Done."

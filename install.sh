@@ -130,7 +130,7 @@ select_bands() {
 # --- ISP profile selection ---
 msg "Select your ISP profile:"
 printf "  ${BOLD}1)${NC} Odido NL       — LTE B1/3/7/32/38, NR5G n1/3/7/38/78\n"
-printf "  ${BOLD}2)${NC} Free Mobile FR — LTE B1/3/7/8/28, NR5G n1/28/78\n"
+printf "  ${BOLD}2)${NC} Free Mobile FR — LTE B1/3/7/8/20/28, NR5G n1/28/78\n"
 printf "  ${BOLD}3)${NC} Custom         — pick your own bands from a list\n"
 printf "\n  Choose [1]: "
 read -r _PROFILE_CHOICE
@@ -241,7 +241,7 @@ chmod 644 "$DB_HELPER"
 _KEEP_CONFIG=""
 OLD_SSH_USER="" OLD_SSH_PASS=""
 if [ -f "$CONFIG" ]; then
-    _KEEP_CONFIG=$(grep -E '^(DB_BACKEND|MONGO_[A-Z_]+|PG_[A-Z_]+|PSQL_BIN|MODEM_MAC|MODEM_WAN_IFACE|REBOOT_[A-Z_]+)=' "$CONFIG" 2>/dev/null) || true
+    _KEEP_CONFIG=$(grep -E '^(DB_BACKEND|MONGO_[A-Z_]+|PG_[A-Z_]+|PSQL_BIN|MODEM_MAC|MODEM_WAN_IFACE|REBOOT_[A-Z_]+|CHECK_INTERVAL_MIN)=' "$CONFIG" 2>/dev/null) || true
     # shellcheck source=/dev/null
     OLD_SSH_USER=$(. "$CONFIG" 2>/dev/null; printf '%s' "${SSH_USER:-}")
     # shellcheck source=/dev/null
@@ -409,7 +409,7 @@ ok "Config written: $CONFIG"
 msg "Installing band-fix.sh..."
 SCRIPT_DEST="$DATA_DIR/band-fix.sh"
 if [ -f "$INSTALLER_DIR/band-fix.sh" ]; then
-    cp "$INSTALLER_DIR/band-fix.sh" "$SCRIPT_DEST"
+    [ "$INSTALLER_DIR/band-fix.sh" -ef "$SCRIPT_DEST" ] || cp "$INSTALLER_DIR/band-fix.sh" "$SCRIPT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$SCRIPT_SRC" -o "$SCRIPT_DEST" || die "Download of band-fix.sh failed"
 elif command -v wget >/dev/null 2>&1; then
@@ -422,24 +422,16 @@ ok "band-fix.sh installed: $SCRIPT_DEST"
 
 # --- Install cron job ---
 msg "Installing cron job..."
-cat > "$CRON_FILE" << 'EOF'
-# u5gmax-bandfix: ISP band enforcement for U5G-Max (profile: $PROFILE_NAME)
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-# On boot: poll until modem online, then apply fix (also restores this cron if wiped)
-@reboot root /data/u5gmax-bandfix/on-boot.sh >> /data/u5gmax-bandfix/band-fix.log 2>&1
-# Hourly check to catch controller-pushed band resets (offset 5min to avoid UniFi controller's own :00 MongoDB activity)
-5 * * * * root /data/u5gmax-bandfix/band-fix.sh >> /data/u5gmax-bandfix/band-fix.log 2>&1
-EOF
-chmod 644 "$CRON_FILE"
-ok "Cron job installed: $CRON_FILE (on-boot + hourly)"
+cron_apply || true
+[ -f "$CRON_FILE" ] || die "Could not write $CRON_FILE"
+ok "Cron job installed: $CRON_FILE (on boot + every ${CHECK_INTERVAL_MIN:-5} min)"
 
 # --- Install u5gmax-bandfix CLI command ---
 msg "Installing u5gmax-bandfix command..."
 CLI_DEST="/usr/local/sbin/u5gmax-bandfix"
 CLI_SRC="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/u5gmax-bandfix.sh"
 if [ -f "$INSTALLER_DIR/u5gmax-bandfix.sh" ]; then
-    cp "$INSTALLER_DIR/u5gmax-bandfix.sh" "$CLI_DEST"
+    [ "$INSTALLER_DIR/u5gmax-bandfix.sh" -ef "$CLI_DEST" ] || cp "$INSTALLER_DIR/u5gmax-bandfix.sh" "$CLI_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$CLI_SRC" -o "$CLI_DEST" || warn "Could not download u5gmax-bandfix.sh"
 fi
@@ -452,7 +444,7 @@ msg "Installing on-boot.sh..."
 ON_BOOT_DEST="$DATA_DIR/on-boot.sh"
 ON_BOOT_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/on-boot.sh"
 if [ -f "$INSTALLER_DIR/on-boot.sh" ]; then
-    cp "$INSTALLER_DIR/on-boot.sh" "$ON_BOOT_DEST"
+    [ "$INSTALLER_DIR/on-boot.sh" -ef "$ON_BOOT_DEST" ] || cp "$INSTALLER_DIR/on-boot.sh" "$ON_BOOT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$ON_BOOT_SRC_URL" -o "$ON_BOOT_DEST" || warn "Could not download on-boot.sh"
 fi
@@ -463,7 +455,7 @@ msg "Installing uninstall.sh..."
 UNINSTALL_DEST="$DATA_DIR/uninstall.sh"
 UNINSTALL_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/uninstall.sh"
 if [ -f "$INSTALLER_DIR/uninstall.sh" ]; then
-    cp "$INSTALLER_DIR/uninstall.sh" "$UNINSTALL_DEST"
+    [ "$INSTALLER_DIR/uninstall.sh" -ef "$UNINSTALL_DEST" ] || cp "$INSTALLER_DIR/uninstall.sh" "$UNINSTALL_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$UNINSTALL_SRC_URL" -o "$UNINSTALL_DEST" || warn "Could not download uninstall.sh"
 fi
@@ -474,7 +466,7 @@ msg "Installing reboot-modem.sh..."
 REBOOT_DEST="$DATA_DIR/reboot-modem.sh"
 REBOOT_SRC_URL="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main/reboot-modem.sh"
 if [ -f "$INSTALLER_DIR/reboot-modem.sh" ]; then
-    cp "$INSTALLER_DIR/reboot-modem.sh" "$REBOOT_DEST"
+    [ "$INSTALLER_DIR/reboot-modem.sh" -ef "$REBOOT_DEST" ] || cp "$INSTALLER_DIR/reboot-modem.sh" "$REBOOT_DEST"
 elif command -v curl >/dev/null 2>&1; then
     curl -sSL "$REBOOT_SRC_URL" -o "$REBOOT_DEST" || warn "Could not download reboot-modem.sh"
 fi
@@ -491,7 +483,7 @@ ok "u5gmax-bandfix installed!"
 printf '\n'
 printf '  Config:      %s\n' "$CONFIG"
 printf '  Log file:    %s\n' "$LOG_FILE"
-printf '  Cron:        on-boot (polls until modem ready) + hourly\n'
+printf '  Cron:        on-boot (polls until modem ready) + every %s min\n' "${CHECK_INTERVAL_MIN:-5}"
 printf '  U5G-Max:     %s\n' "$U5G_IP"
 printf '  ICCID:       %s\n' "$ICCID"
 printf '\n'

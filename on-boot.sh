@@ -8,7 +8,6 @@ set -euo pipefail
 exec </dev/null
 
 SCRIPT_DEST="/data/u5gmax-bandfix/band-fix.sh"
-CRON_FILE="/etc/cron.d/u5gmax-bandfix"
 LOG_FILE="/data/u5gmax-bandfix/band-fix.log"
 TMP_DIR="/data/u5gmax-bandfix/tmp"
 DATA_DIR="/data/u5gmax-bandfix"
@@ -22,20 +21,6 @@ log() {
 mkdir -p "$TMP_DIR"
 chmod 700 "$TMP_DIR"
 trap 'rm -f "$TMP_DIR/on-boot-ip.txt" "$TMP_DIR"/db_* "$TMP_DIR"/neigh_*' EXIT
-
-# Restore cron job if wiped by a firmware update
-if [ ! -f "$CRON_FILE" ]; then
-    log "Cron job missing — restoring..."
-    cat > "$CRON_FILE" << 'EOF'
-# u5gmax-bandfix: Odido NL band enforcement for U5G-Max
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-@reboot root /data/u5gmax-bandfix/on-boot.sh >> /data/u5gmax-bandfix/band-fix.log 2>&1
-5 * * * * root /data/u5gmax-bandfix/band-fix.sh >> /data/u5gmax-bandfix/band-fix.log 2>&1
-EOF
-    chmod 644 "$CRON_FILE"
-    log "Cron job restored"
-fi
 
 # Restore scheduled reboot cron entry if wiped by a firmware update
 REBOOT_CRON_FILE="/etc/cron.d/u5gmax-reboot"
@@ -93,7 +78,13 @@ if [ -f "$DATA_DIR/u5gmax-db.sh" ]; then
     . "$DATA_DIR/u5gmax-db.sh"
 else
     db_get_modem_ip() { DB_ERROR="u5gmax-db.sh missing (run 'u5gmax-bandfix update')"; return 2; }
+    cron_apply() { return 1; }
 fi
+
+# Restore the cron job if a firmware update wiped it
+if cron_apply; then log "Cron job restored"; fi
+# A reboot is a fresh start for the retry limits in band-fix.sh
+rm -f "$DATA_DIR/.fix_failed" "$DATA_DIR/.wcdma_reset"
 
 # _port22_open <ip> — is sshd on the modem answering? (bash /dev/tcp, background+SIGKILL, 10s max)
 _port22_open() {
@@ -110,7 +101,7 @@ _port22_open() {
 _run_fix() {
     "$SCRIPT_DEST" >> "$LOG_FILE" 2>&1 && \
         log "Boot fix applied successfully" || \
-        log "band-fix exited with error (will retry via hourly cron)"
+        log "band-fix exited with error (will retry via cron)"
     exit 0
 }
 
@@ -154,4 +145,4 @@ if [ "$_db_down" -eq 1 ]; then
     log "Cached IP $_cached_ip did not answer within 10 minutes (modem may have a new IP) — running band-fix once anyway"
     _run_fix
 fi
-log "U5G-Max did not appear within 10 minutes — band-fix will run via hourly cron"
+log "U5G-Max did not appear within 10 minutes — band-fix will run via cron"

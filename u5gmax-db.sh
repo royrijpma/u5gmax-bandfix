@@ -1,5 +1,5 @@
 #!/bin/bash
-# u5gmax-db.sh — shared database helper for u5gmax-bandfix (sourced by the other scripts, not run on its own)
+# u5gmax-db.sh — shared database, modem and cron helpers for u5gmax-bandfix (sourced by the other scripts, not run on its own)
 #
 # Where UniFi keeps the modem IP and the device SSH credentials:
 #   - Older UniFi Network: MongoDB on localhost:27117, database "ace"
@@ -566,4 +566,25 @@ _db_info_body() {
     ip -4 neigh show 2>/dev/null | grep -vE 'FAILED|INCOMPLETE' | head -n 15 | sed 's/^/    /'
 
     printf '\nIf a lookup failed: share this output (check it first) so we can find the right PG_* settings.\n'
+}
+
+# --- Cron job ---
+# cron_apply — write /etc/cron.d/u5gmax-bandfix when it is missing or differs from the configured interval.
+# CHECK_INTERVAL_MIN in config: minutes between checks, 1-59 (default 5); 60 or more = once an hour at :05.
+# Starts at minute 2, not :00, to stay clear of the UniFi controller's own top-of-the-hour jobs.
+# Returns 0 when the file was written, 1 when nothing had to change or it could not be written.
+CRON_MAIN_FILE="${CRON_MAIN_FILE:-/etc/cron.d/u5gmax-bandfix}"
+cron_apply() {
+    local _iv="${CHECK_INTERVAL_MIN:-5}" _when _want _d=/data/u5gmax-bandfix
+    printf '%s' "$_iv" | grep -qE '^[1-9][0-9]{0,3}$' || _iv=5
+    if [ "$_iv" -ge 60 ]; then _when="5"; elif [ "$_iv" -eq 1 ]; then _when="*"; else _when="2-59/$_iv"; fi
+    _want="# u5gmax-bandfix: ISP band enforcement for the U5G-Max. Written by the scripts; set CHECK_INTERVAL_MIN in $_d/config
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+@reboot root $_d/on-boot.sh >> $_d/band-fix.log 2>&1
+$_when * * * * root $_d/band-fix.sh >> $_d/band-fix.log 2>&1"
+    [ "$(cat "$CRON_MAIN_FILE" 2>/dev/null)" = "$_want" ] && return 1
+    # cron ignores file names with a dot, so the temporary file never runs
+    printf '%s\n' "$_want" > "$CRON_MAIN_FILE.new" 2>/dev/null || return 1
+    chmod 644 "$CRON_MAIN_FILE.new" && mv "$CRON_MAIN_FILE.new" "$CRON_MAIN_FILE"
 }

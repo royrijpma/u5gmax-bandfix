@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.6.4"
+VERSION="1.7.0"
 DATA_DIR="/data/u5gmax-bandfix"
 CONFIG="$DATA_DIR/config"
 SSH_KEY="$DATA_DIR/id_ed25519"
@@ -144,7 +144,7 @@ _resolve_band_profile() {
         freemobile)
             PROFILE_NAME="Free Mobile FR"
             MODEM_MODEL="UMBBE631"
-            LTE_REQUIRED="1,3,7,8,28"
+            LTE_REQUIRED="1,3,7,8,20,28"
             NR5G_SA_REQUIRED="1,28,78"
             NR5G_NSA_REQUIRED="1,28,78"
             ;;
@@ -262,13 +262,14 @@ get_last_result() {
 }
 
 cron_status() {
-    if [ -f "$CRON_FILE" ]; then
-        local min
-        min=$(grep -E "^[0-9]+ \* \* \* \* root /data/u5gmax-bandfix/band-fix" "$CRON_FILE" | awk '{print $1}' | head -1)
-        printf 'active (hourly at :%02d)' "${min:-0}"
-    else
-        echo "NOT INSTALLED"
-    fi
+    local when
+    [ -f "$CRON_FILE" ] || { echo "NOT INSTALLED"; return; }
+    when=$(awk '$7 ~ /band-fix\.sh$/ {print $1; exit}' "$CRON_FILE")
+    case "$when" in
+        "*")  printf 'active (every minute)' ;;
+        */*)  printf 'active (every %s min)' "${when#*/}" ;;
+        *)    printf 'active (hourly at :%02d)' "${when:-0}" ;;
+    esac
 }
 
 # Parse a comma-separated day list (1=Monday .. 7=Sunday, as shown in the menu) into
@@ -671,7 +672,7 @@ action_switch_profile() {
 
     printf "\n${Y}Switch ISP profile${NC}\n\n"
     printf "  ${W}1)${NC} Odido NL       — LTE B1/3/7/32/38, NR5G n1/3/7/38/78\n"
-    printf "  ${W}2)${NC} Free Mobile FR — LTE B1/3/7/8/28,  NR5G n1/28/78\n"
+    printf "  ${W}2)${NC} Free Mobile FR — LTE B1/3/7/8/20/28,  NR5G n1/28/78\n"
     printf "  ${W}3)${NC} Custom         — pick your own bands from a list\n"
     printf "  ${W}0)${NC} Cancel\n"
     printf "\n  Current: ${W}${PROFILE_NAME}${NC}\n\n"

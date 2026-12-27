@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.0 (2026-12-27)
+- **Bands are now checked every 5 minutes instead of every hour.** After a modem reboot or a controller reset, the right bands are back much sooner. Set `CHECK_INTERVAL_MIN` in the config to change it (1-59 minutes, or `60` for once an hour). Existing installs switch over by themselves after the update. The configurable interval comes from nicolasdesilles in pull request #3.
+- **No repeated radio resets.** If a fix does not work, or the modem stays on 3G, the script waits an hour before it tries again. A check from the menu always tries.
+- **Free Mobile FR: LTE band 20 is now allowed.** It is needed in less populated areas, where the French operators share one network. Reported and submitted by mccob (issue #4, pull request #5).
+- **Fix: running `install.sh` from its own install directory no longer stops** on copying a file onto itself. Found by volkermauel in pull request #6.
+- **Shorter log:** a check that finds everything in order now writes one line instead of eight.
+
 ## v1.6.4 (2026-12-27)
 - **Fix: no more false error after applying the bands.** The modem can take a moment to start using new bands, but we already checked after one second. We now wait for up to a minute. If the bands are still wrong after that, the log says whether the modem stored them but does not use them yet.
 - Confirmed on a real Cloud Gateway Fiber with PostgreSQL and a U5G-Max on Odido NL: the modem was found at its new IP, the SSH key was reinstalled, and the bands were applied and verified as compliant.
