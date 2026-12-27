@@ -614,14 +614,34 @@ else
 fi
 
 # --- Verify ---
-log "Verifying..."
+# The modem accepts set-radio-pref at once but can apply it later: on a UCG Fiber the live preference was still
+# the old one a second after "SUCCESS". Poll for up to a minute; a failed read (radio re-registering) is not fatal.
+log "Verifying (the modem can take up to a minute to switch bands)..."
 _ssh_out="$TMP_DIR/ssh_verify.txt"
-_get_radio_pref "$_ssh_out" "verify" || \
-    { rm -f "$_ssh_out"; die "verify get-radio-pref failed"; }
-VERIFY=$(cat "$_ssh_out")
+REMAINING="  no answer from the modem"
+_vstart=$(date +%s)
+while :; do
+    sleep 3
+    VERIFY=""
+    if _get_radio_pref "$_ssh_out" "verify"; then VERIFY=$(tr -d '\r\n\t' < "$_ssh_out"); fi
+    if printf '%s' "$VERIFY" | grep -q '"mode"'; then
+        REMAINING=$(check_compliance "$VERIFY") || REMAINING="  unreadable answer from the modem"
+        [ -z "$REMAINING" ] && break
+    fi
+    [ $(( $(date +%s) - _vstart )) -ge 60 ] && break
+done
 rm -f "$_ssh_out"
-REMAINING=$(check_compliance "$VERIFY")
 if [ -n "$REMAINING" ]; then
+    # Tell "not stored" apart from "stored, but not active": ask for the stored per-SIM profile
+    _tmpfile="$TMP_DIR/u5gmax-bandfix-$(date +%s%N)-stored.json"
+    printf '{"method":"get-radio-pref","params":{"iccid":"%s"}}\n' "$ICCID" > "$_tmpfile"
+    _ssh_bg "$_ssh_out" $SSH_OPTS "${SSH_USER}@${U5G_IP}" "$WWAN_CTL" < "$_tmpfile" || true
+    _stored=$(tr -d '\r\n\t' < "$_ssh_out"); rm -f "$_tmpfile" "$_ssh_out"
+    if [ -n "$_stored" ] && _sm=$(check_compliance "$_stored") && [ -z "$_sm" ]; then
+        log "The modem stored the ${PROFILE_NAME} bands for this SIM, but still uses other bands after 60s"
+    else
+        log "Stored profile for this SIM: ${_stored:-no answer}"
+    fi
     die "Fix applied but config still non-compliant:$REMAINING"
 fi
 

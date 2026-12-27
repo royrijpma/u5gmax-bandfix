@@ -12,6 +12,9 @@ The modem is detected automatically by searching for any `UMBBE*` model in the c
 
 ## Changelog
 
+### v1.6.4 (2026-12-27)
+- **Geen onterechte foutmelding meer na het instellen van de banden.** Het modem kan even nodig hebben om nieuwe banden te gebruiken, terwijl we al na een seconde controleerden. We wachten nu maximaal een minuut. Lukt het dan nog niet, dan staat in de log of het modem de banden wel heeft opgeslagen maar nog niet gebruikt.
+
 ### v1.6.3 (2026-12-27)
 - **Updaten gaat nu in één keer goed.** Optie 6 haalde de bestanden op via de branchnaam. GitHub bewaart die tot vijf minuten in een cache, dus vlak na een nieuwe versie kreeg je de oude of een mix van oud en nieuw. Nu halen we alles op van één vaste commit, en installeren we pas als alle bestanden compleet zijn. Mislukt er iets, dan blijft je huidige versie staan.
 - **Na een update opent het menu vanzelf opnieuw en controleert het direct de banden.** Je hoeft niets meer zelf te starten.
