@@ -1,140 +1,140 @@
-# U5G-Max nabootsen op een SBC
+# Imitating a U5G-Max on an SBC
 
-In deze map staan de bouwstenen om een UniFi U5G-Max na te doen op een Linux-bordje (een Raspberry Pi, een NanoPi, een OpenWrt-router of gewoon een Linux-pc). Het idee: de Cloud Gateway (UCG) denkt dat hij een U5G-Max als failover heeft, maar in werkelijkheid gaat het verkeer via de uplink van de SBC naar buiten, bijvoorbeeld Starlink.
+This folder holds the building blocks to imitate a UniFi U5G-Max on a Linux board (a Raspberry Pi, a NanoPi, an OpenWrt router or just a Linux PC). The idea: the Cloud Gateway (UCG) thinks it has a U5G-Max as failover, while the traffic really leaves through the SBC's uplink, for example Starlink.
 
-Dit is nog niet compleet. Het deel waarmee de modem zich bij de controller meldt en geadopteerd wordt (het inform-protocol) zit er nog niet in. Dat komt later. Wat er nu ligt is het datapad (de GRE-tunnel met NAT) en een nep-versie van de modemtools waar onze eigen scripts mee praten.
+This is not complete yet. The part where the modem announces itself to the controller and gets adopted (the inform protocol) is still missing. That comes later. What is here now is the data path (the GRE tunnel with NAT) and a fake version of the modem tools that our own scripts talk to.
 
-## Hoe de echte modem werkt
+## How the real modem works
 
-De U5G-Max draait OpenWrt 25.12.2 (kernel 5.4, ipq53xx). De controller zet in `/tmp/running.cfg` onder andere `mbb.mode`. Er zijn twee modi.
+The U5G-Max runs OpenWrt 25.12.2 (kernel 5.4, ipq53xx). The controller sets `mbb.mode`, among other things, in `/tmp/running.cfg`. There are two modes.
 
-### Failover (dit bootsen we na)
+### Failover (this is what we imitate)
 
-De modem hangt met zijn LAN-poort (br0) aan het LAN en krijgt via DHCP een adres van de UCG. De UCG bouwt daarna een GRE-tunnel naar dat adres. Alles wat de UCG door die tunnel stuurt, zet de modem met NAT door naar het mobiele netwerk (wwan0).
+The modem is connected to the LAN with its LAN port (br0) and gets an address from the UCG through DHCP. The UCG then builds a GRE tunnel to that address. Everything the UCG sends through that tunnel is forwarded by the modem, with NAT, to the mobile network (wwan0).
 
 ```
   internet
      |
-  [wwan0]  <- op de SBC: UPLINK_IF (bv. Starlink)
+  [wwan0]  <- on the SBC: UPLINK_IF (e.g. Starlink)
   U5G-Max / SBC
   [br0] ---- LAN ---- [UCG]
     \___ gre1 (L3-GRE) ___/
    tun_local_ip      tun_local_ip + 1
 ```
 
-Wat het script op de modem doet (`activate_mbb_network_inet_interface.sh`, failover-pad):
+What the script on the modem does (`activate_mbb_network_inet_interface.sh`, failover path):
 
-- Het leest `mbb.gre.tunnel.ip` en `mbb.gre.tunnel.netmask` uit de config. Dat is het eigen tunneladres. De UCG krijgt altijd het volgende adres (laatste getal plus 1).
-- `lan_ip` is het DHCP-adres op br0, `gw_ip` de default gateway via br0 (het LAN-adres van de UCG).
-- `ip tunnel add gre1 mode gre remote $gw_ip local $lan_ip ttl 255`, dan de link omhoog en het tunneladres erop. Dit is gewone L3-GRE, geen gretap.
-- Het carrier-adres komt op wwan0.
-- iptables: van buitenaf mag alleen antwoordverkeer naar de modem zelf. Nieuw verkeer van buiten naar het carrier-adres gaat door naar de UCG (DNAT). Verkeer van de UCG naar buiten krijgt het carrier-adres als afzender (SNAT), de rest uit het tunnelsubnet gaat via MASQUERADE. In de FORWARD-keten is alleen tunnelverkeer toegestaan, de policy is DROP.
-- MSS-clamping: `MIN_MTU = min(wwan-MTU, 1476)`, en TCP-MSS wordt `MIN_MTU - 40` (IPv6: `- 60`).
-- Na het opzetten wordt de conntrack-tabel geleegd. Bij uitschakelen gaat de tunnel weg en worden de regels opgeruimd.
+- It reads `mbb.gre.tunnel.ip` and `mbb.gre.tunnel.netmask` from the config. That is its own tunnel address. The UCG always gets the next address (last number plus 1).
+- `lan_ip` is the DHCP address on br0, `gw_ip` the default gateway via br0 (the UCG's LAN address).
+- `ip tunnel add gre1 mode gre remote $gw_ip local $lan_ip ttl 255`, then it brings the link up and puts the tunnel address on it. This is plain L3 GRE, not gretap.
+- The carrier address goes on wwan0.
+- iptables: from outside, only reply traffic may reach the modem itself. New traffic from outside to the carrier address is passed on to the UCG (DNAT). Outgoing traffic from the UCG gets the carrier address as its source (SNAT); the rest of the tunnel subnet goes through MASQUERADE. The FORWARD chain only allows tunnel traffic, and its policy is DROP.
+- MSS clamping: `MIN_MTU = min(wwan MTU, 1476)`, and the TCP MSS becomes `MIN_MTU - 40` (IPv6: `- 60`).
+- After setup, the conntrack table is flushed. When switched off, the tunnel is removed and the rules are cleaned up.
 
-### Primary internet (alleen ter info, niet gebouwd)
+### Primary internet (for information only, not built)
 
-Hier zit de modem op de WAN-poort van de UCG en doet hij een soort IP-passthrough. Hij zet het gateway-adres van de provider (uit `uiwwand-ctl get-ip-settings`, `ipv4-gateway`) met prefix op br0, doet SNAT naar het carrier-adres en geeft de UCG via dnsmasq een vaste /30-lease (UCG op .165, modem op .166). Dit bouwen we nu niet na.
+Here the modem is connected to the UCG's WAN port and does a kind of IP passthrough. It puts the ISP's gateway address (from `uiwwand-ctl get-ip-settings`, `ipv4-gateway`) with its prefix on br0, does SNAT to the carrier address, and gives the UCG a fixed /30 lease through dnsmasq (UCG on .165, modem on .166). We do not imitate this for now.
 
-## Wat er in deze map staat
+## What is in this folder
 
-| Bestand | Wat het doet |
+| File | What it does |
 |---|---|
-| `uiwwand-ctl` | Nep-versie van de modemtool. Leest JSON-regels op stdin, geeft per regel één JSON-regel terug. Python 3. |
-| `uiconnmon-ctl` | Nep-versie van de verbindingsmonitor (`get-status`). Klein sh-scriptje dat `uiwwand-ctl` aanroept. |
-| `failover.sh` | Zet het failover-datapad op de SBC op of ruimt het op: `start`, `stop`, `status`, `restart`, met `--dry-run`. POSIX sh, dus ook geschikt voor de ash-shell van OpenWrt. |
-| `failover.env.example` | Voorbeeld van de instellingen voor `failover.sh`. |
-| `fixtures/state.json` | Begintoestand voor de nep-tools. Alle waarden zijn verzonnen (ICCID `8931000000000000001`, adressen uit documentatiebereiken). |
-| `test.sh` | Tests voor alles hierboven. |
+| `uiwwand-ctl` | Fake version of the modem tool. Reads JSON lines on stdin and returns one JSON line for each. Python 3. |
+| `uiconnmon-ctl` | Fake version of the connection monitor (`get-status`). Small sh script that calls `uiwwand-ctl`. |
+| `failover.sh` | Sets up or removes the failover data path on the SBC: `start`, `stop`, `status`, `restart`, with `--dry-run`. POSIX sh, so it also works in OpenWrt's ash shell. |
+| `failover.env.example` | Example settings for `failover.sh`. |
+| `fixtures/state.json` | Initial state for the fake tools. All values are made up (ICCID `8931000000000000001`, addresses from documentation ranges). |
+| `test.sh` | Tests for everything above. |
 
-### De nep uiwwand-ctl
+### The fake uiwwand-ctl
 
-Ondersteunde methodes: `get-sim-state`, `get-radio-status`, `get-radio-pref` (met `iccid`), `set-radio-pref` (met `iccid`, `mode`, `lte_band`, `nr5g_sa_band`, `nr5g_nsa_band`), `get-state`, `get-modem-state`, `get-sim-config`, `get-ip-settings`, `get-ipv6-settings` en `network-reattach`. Een onbekende methode of kapotte invoer geeft `{"error":-1}`. De exitcode is altijd 0.
+Supported methods: `get-sim-state`, `get-radio-status`, `get-radio-pref` (with `iccid`), `set-radio-pref` (with `iccid`, `mode`, `lte_band`, `nr5g_sa_band`, `nr5g_nsa_band`), `get-state`, `get-modem-state`, `get-sim-config`, `get-ip-settings`, `get-ipv6-settings` and `network-reattach`. An unknown method or broken input returns `{"error":-1}`. The exit code is always 0.
 
 ```sh
 echo '{"method":"get-radio-pref","params":{"iccid":"8931000000000000001"}}' | ./uiwwand-ctl
-./uiwwand-ctl get-radio-status          # methode als argument kan ook
+./uiwwand-ctl get-radio-status          # the method can also be an argument
 ./uiconnmon-ctl get-status
 ```
 
-De toestand staat in een JSON-bestand. Dat bestand wordt bij de eerste aanroep gemaakt uit de fixture. Instellen gaat met omgevingsvariabelen:
+The state is kept in a JSON file, which is created from the fixture on the first call. You configure it with environment variables:
 
-- `U5G_SIM_STATE`: pad van het statebestand (standaard `/var/lib/u5g-sim/state.json`).
-- `U5G_SIM_FIXTURE`: fixture om mee te beginnen (standaard `fixtures/state.json` naast het script).
-- `SIM_REREG_DELAY`: aantal seconden dat de radio na `set-radio-pref` of `network-reattach` "opnieuw registreert". In die tijd meldt `get-radio-status` geen dekking en geen carriers.
-- `SIM_EMPTY=1`: geeft helemaal niets terug, zoals de echte modem doet als hij nog aan het opstarten is.
-- `U5G_SIM_UPLINK_IF`: als je dit zet, haalt `get-ip-settings` adres, netmask, gateway en MTU van dat interface in plaats van uit de fixture.
+- `U5G_SIM_STATE`: path of the state file (default `/var/lib/u5g-sim/state.json`).
+- `U5G_SIM_FIXTURE`: fixture to start from (default `fixtures/state.json` next to the script).
+- `SIM_REREG_DELAY`: number of seconds the radio is "re-registering" after `set-radio-pref` or `network-reattach`. During that time, `get-radio-status` reports no coverage and no carriers.
+- `SIM_EMPTY=1`: returns nothing at all, like the real modem does while it is still starting up.
+- `U5G_SIM_UPLINK_IF`: when set, `get-ip-settings` takes the address, netmask, gateway and MTU from that interface instead of the fixture.
 
-Na `set-radio-pref` volgt `get-radio-pref` meteen de nieuwe instelling, en `get-radio-status` kiest nieuwe carriers (`ca-lte`, `ca-nr`) uit de cellen die in de fixture onder `network` staan, alleen binnen de toegestane bands. Bands die de hardware niet kent (zie `hardware` in de fixture) geven een fout.
+After `set-radio-pref`, `get-radio-pref` follows the new setting immediately, and `get-radio-status` picks new carriers (`ca-lte`, `ca-nr`) from the cells listed under `network` in the fixture, only within the allowed bands. Bands the hardware does not know (see `hardware` in the fixture) return an error.
 
-Het antwoord op `set-radio-pref` is `{"result":{}}`. Dat is precies waar `band-fix.sh` op controleert (`grep '"result":{}'`); `test.sh` speelt de aanroepen van `band-fix.sh` na tegen de nep, inclusief de controlefunctie die letterlijk uit `band-fix.sh` wordt gehaald.
+The answer to `set-radio-pref` is `{"result":{}}`. That is exactly what `band-fix.sh` checks for (`grep '"result":{}'`); `test.sh` replays the calls of `band-fix.sh` against the fake, including the check function, which is taken literally from `band-fix.sh`.
 
-Afhankelijkheid: Python 3. Op OpenWrt is `python3-light` genoeg (json, fcntl, subprocess). Dat kost een paar MB opslag; op een SBC is dat geen probleem, op een kleine router misschien wel.
+Dependency: Python 3. On OpenWrt, `python3-light` is enough (json, fcntl, subprocess). It takes a few MB of storage; that is no problem on an SBC, but it may be on a small router.
 
 ### failover.sh
 
 ```sh
-cp failover.env.example /etc/u5g-sim/failover.env   # en invullen
-./failover.sh --dry-run start    # alleen laten zien wat er zou gebeuren
+cp failover.env.example /etc/u5g-sim/failover.env   # and fill it in
+./failover.sh --dry-run start    # only show what would happen
 ./failover.sh start
 ./failover.sh status
 ./failover.sh stop
 ```
 
-De belangrijkste instellingen (alles staat met uitleg in `failover.env.example`):
+The most important settings (all of them are explained in `failover.env.example`):
 
-- `UPLINK_IF`: de uplink die de rol van wwan0 speelt.
-- `LAN_IF`: de LAN-kant naar de UCG. `LAN_IP` en `GW_IP` worden daar automatisch uit gehaald (eerste IPv4-adres en de default route via dat interface), of je vult ze zelf in.
-- `TUN_LOCAL_IP` en `TUN_NETMASK`: ons tunneladres. De UCG-kant is altijd dit adres plus 1. Je kunt ook `MBB_CFG` naar een bestand in de stijl van `running.cfg` laten wijzen; dan weigert het script te starten als `mbb.mode` niet `failover` is.
-- `UPLINK_IP`: het adres voor DNAT/SNAT. Leeg betekent: het adres dat de uplink al heeft. Het script zet zelf alleen een adres op de uplink als je `UPLINK_IP_ASSIGN=1` zet.
-- `UPLINK_MTU`, `GRE_MAX_MTU`: samen bepalen ze `MIN_MTU`.
+- `UPLINK_IF`: the uplink that plays the role of wwan0.
+- `LAN_IF`: the LAN side towards the UCG. `LAN_IP` and `GW_IP` are derived from it automatically (first IPv4 address and the default route via that interface), or you fill them in yourself.
+- `TUN_LOCAL_IP` and `TUN_NETMASK`: our tunnel address. The UCG side is always this address plus 1. You can also point `MBB_CFG` to a file in the style of `running.cfg`; the script then refuses to start when `mbb.mode` is not `failover`.
+- `UPLINK_IP`: the address for DNAT/SNAT. Empty means: the address the uplink already has. The script only puts an address on the uplink itself when you set `UPLINK_IP_ASSIGN=1`.
+- `UPLINK_MTU`, `GRE_MAX_MTU`: together they determine `MIN_MTU`.
 
-Wat het anders doet dan de modem, zodat de SBC bruikbaar blijft voor andere dingen:
+What it does differently from the modem, so the SBC stays usable for other things:
 
-- Alle regels staan in eigen ketens (`U5G_IN`, `U5G_FWD`, `U5G_PRE`, `U5G_POST`, `U5G_MSS`). `stop` haalt precies die weg, en `start` begint altijd met opruimen, dus twee keer starten kan geen kwaad.
-- De modem zet de FORWARD-policy op DROP. Wij zetten een DROP aan het eind van onze eigen keten, en die keten ziet alleen verkeer van en naar de tunnel. Wil je het echt zoals de modem, zet dan `FORWARD_POLICY_DROP=1` (de oude policy komt bij `stop` terug).
-- Het script zet ook de MTU van gre1 op `MIN_MTU`. De modem doet dat niet expliciet (de kernel kiest bij een 1500-onderlaag al 1476), maar onder WireGuard is het nodig.
-- De oude MTU van de uplink wordt bij `stop` teruggezet.
-- Met `UPLINK_INPUT_DROP=0` en `INBOUND_DNAT=0` zet je de twee strengste modemregels uit, bijvoorbeeld als je via de uplink nog op de SBC wilt kunnen inloggen.
+- All rules are in their own chains (`U5G_IN`, `U5G_FWD`, `U5G_PRE`, `U5G_POST`, `U5G_MSS`). `stop` removes exactly those, and `start` always begins by cleaning up, so starting twice does no harm.
+- The modem sets the FORWARD policy to DROP. We put a DROP at the end of our own chain, and that chain only sees traffic to and from the tunnel. If you want it exactly like the modem, set `FORWARD_POLICY_DROP=1` (the old policy is restored on `stop`).
+- The script also sets the MTU of gre1 to `MIN_MTU`. The modem does not do that explicitly (on a 1500 underlay the kernel already picks 1476), but it is needed over WireGuard.
+- The old MTU of the uplink is restored on `stop`.
+- With `UPLINK_INPUT_DROP=0` and `INBOUND_DNAT=0` you switch off the two strictest modem rules, for example if you still want to log in to the SBC through the uplink.
 
-We gebruiken iptables, net als de modem. Op een moderne OpenWrt (fw4/nftables) installeer je daarvoor `iptables-nft`; de regels landen dan gewoon in nftables, naast die van fw4.
+We use iptables, just like the modem. On a modern OpenWrt (fw4/nftables) you install `iptables-nft` for that; the rules then simply end up in nftables, next to those of fw4.
 
-Benodigde pakketten (onbevestigd, niet op een echte OpenWrt-SBC getest):
+Required packages (unconfirmed, not tested on a real OpenWrt SBC):
 
-- OpenWrt: `ip-full`, `kmod-gre`, `iptables-nft`, `kmod-nft-compat`, `iptables-mod-conntrack-extra` (of vergelijkbaar voor de TCPMSS- en conntrack-matches), `ip6tables-nft` (optioneel), `conntrack` (optioneel), `python3-light` (voor de nep-tools).
+- OpenWrt: `ip-full`, `kmod-gre`, `iptables-nft`, `kmod-nft-compat`, `iptables-mod-conntrack-extra` (or similar, for the TCPMSS and conntrack matches), `ip6tables-nft` (optional), `conntrack` (optional), `python3-light` (for the fake tools).
 - Debian/Raspberry Pi OS: `iproute2`, `iptables`, `conntrack`, `python3`.
 
-## Let op: GRE komt niet door Starlink
+## Note: GRE does not get through Starlink
 
-GRE is IP-protocol 47, geen TCP of UDP. Starlink zit achter CGNAT, en die laat GRE niet door. Een GRE-tunnel rechtstreeks van de UCG naar een SBC achter Starlink werkt dus niet. Ook als de SBC op hetzelfde LAN staat als de UCG maar je later de verbinding over internet wilt leggen, loop je hiertegen aan.
+GRE is IP protocol 47, not TCP or UDP. Starlink is behind CGNAT, which does not let GRE through. So a GRE tunnel straight from the UCG to an SBC behind Starlink does not work. You also run into this when the SBC is on the same LAN as the UCG but you want to move the connection over the internet later.
 
-De oplossing: leg eerst een WireGuard-tunnel (UDP) tussen de UCG-kant en de SBC, en laat de GRE-tunnel daar overheen lopen. In `failover.env` wordt `LAN_IF` dan het WireGuard-interface, en `LAN_IP` en `GW_IP` worden de WireGuard-adressen (meestal met de hand ingevuld, want er is geen default route via wg0). Let op de MTU: WireGuard heeft standaard 1420, GRE haalt daar nog 24 af, dus zet `GRE_MAX_MTU=1396`.
+The solution: first set up a WireGuard tunnel (UDP) between the UCG side and the SBC, and run the GRE tunnel over it. In `failover.env`, `LAN_IF` then becomes the WireGuard interface, and `LAN_IP` and `GW_IP` become the WireGuard addresses (usually filled in by hand, because there is no default route via wg0). Mind the MTU: WireGuard defaults to 1420 and GRE takes another 24 off that, so set `GRE_MAX_MTU=1396`.
 
-Of de UCG een failover-tunnel accepteert naar een adres dat niet op het LAN zit, weten we nog niet.
+We do not know yet whether the UCG accepts a failover tunnel to an address that is not on the LAN.
 
-## Wat we nog niet weten
+## What we do not know yet
 
-- Het hele adoptie/inform-deel: hoe de UCG de modem vindt, adopteert en `running.cfg` pusht. Zonder dat bouwt de UCG geen tunnel naar de SBC. Dit is de volgende stap.
-- Hoe de UCG zelf aan zijn kant van de tunnel routeert en wanneer hij overschakelt.
-- Het exacte formaat van het antwoord op `set-radio-pref`. We weten alleen dat `band-fix.sh` op `"result":{}` controleert, dus dat geeft de nep terug.
-- Hoe de echte `uiwwand-ctl` reageert op onbekende bands, een verkeerde ICCID of een `get-radio-pref` zonder ICCID. De nep geeft dan `{"error":-1}`; dat is een gok.
-- Hoe `get-radio-status` eruitziet bij alleen LTE, bij 5G SA of zonder dekking. We hebben alleen een NSA-voorbeeld (LTE plus 5G). De velden `band-class` (`b20` voor LTE), `rat-mode-active` (`NONE` zonder dekking) en `registration-state` (`2` tijdens zoeken) zijn verzonnen.
-- Of `uiconnmon-ctl` zijn methode op stdin of als argument verwacht. De nep doet allebei.
-- Welke MTU de modem precies op wwan0 zet. Wij lezen "zet de wwan0-MTU" als: wwan0 krijgt `MIN_MTU`. Met `SET_UPLINK_MTU=0` laat het script de uplink met rust.
-- Of de modem `-m state` of `-m conntrack` gebruikt en of de MSS-regels alleen op SYN-pakketten werken. Voor het gedrag maakt dat niet uit.
+- The whole adoption/inform part: how the UCG finds the modem, adopts it and pushes `running.cfg`. Without that, the UCG does not build a tunnel to the SBC. This is the next step.
+- How the UCG routes on its own side of the tunnel, and when it switches over.
+- The exact format of the answer to `set-radio-pref`. We only know that `band-fix.sh` checks for `"result":{}`, so that is what the fake returns.
+- How the real `uiwwand-ctl` responds to unknown bands or a wrong ICCID. The fake then returns `{"error":-1}`; that is a guess. The fake also returns that for a `get-radio-pref` without an ICCID, while the real modem returns its live preference (seen on firmware 7.5.3 and 8.0.4).
+- What `get-radio-status` looks like with LTE only, with 5G SA or without coverage. We only have an NSA example (LTE plus 5G). The fields `band-class` (`b20` for LTE), `rat-mode-active` (`NONE` without coverage) and `registration-state` (`2` while searching) are made up.
+- Whether `uiconnmon-ctl` expects its method on stdin or as an argument. The fake does both.
+- Which MTU the modem sets on wwan0 exactly. We read "set the wwan0 MTU" as: wwan0 gets `MIN_MTU`. With `SET_UPLINK_MTU=0` the script leaves the uplink alone.
+- Whether the modem uses `-m state` or `-m conntrack`, and whether the MSS rules only work on SYN packets. It makes no difference for the behaviour.
 
-## Testen
+## Testing
 
 ```sh
-./test.sh             # alles; de netns-test draait alleen als root met werkende 'ip netns'
-./test.sh --no-netns  # zonder netwerk-namespaces
+./test.sh             # everything; the netns test only runs as root with a working 'ip netns'
+./test.sh --no-netns  # without network namespaces
 ```
 
-Wat er getest wordt:
+What is tested:
 
-- Syntax: `bash -n`, `sh -n`, Python-compilatie, geldige JSON, en shellcheck als die er is.
-- De nep-tools: standaardwaarden, `set-radio-pref` gevolgd door `get-radio-pref` en `get-radio-status`, foutgevallen, de re-registratievertraging, en de volledige aanroepvolgorde van `band-fix.sh`.
-- `failover.sh --dry-run`: alle iptables- en ip-regels uit de modem staan erin, in de goede volgorde, met de goede MTU/MSS, ook met invoer uit een `running.cfg`, en foute invoer wordt geweigerd.
-- Met netwerk-namespaces (als root): drie namespaces (UCG, SBC, internet) met veth-koppelingen. We controleren dat verkeer van de UCG naar buiten het uplink-adres als afzender krijgt, dat verkeer van buiten naar het uplink-adres bij de UCG uitkomt, dat de hairpin werkt (UCG naar zijn eigen publieke adres), dat twee keer starten niets dubbel doet, en dat `stop` alles weer weghaalt.
+- Syntax: `bash -n`, `sh -n`, Python compilation, valid JSON, and shellcheck when it is available.
+- The fake tools: default values, `set-radio-pref` followed by `get-radio-pref` and `get-radio-status`, error cases, the re-registration delay, and the full call sequence of `band-fix.sh`.
+- `failover.sh --dry-run`: all iptables and ip rules of the modem are there, in the right order, with the right MTU/MSS, also with input from a `running.cfg`, and wrong input is refused.
+- With network namespaces (as root): three namespaces (UCG, SBC, internet) with veth links. We check that outgoing traffic from the UCG gets the uplink address as its source, that traffic from outside to the uplink address reaches the UCG, that the hairpin works (UCG to its own public address), that starting twice does nothing double, and that `stop` removes everything again.
 
-Heeft de kernel geen GRE-module (zoals in sommige containers), dan gebruikt de netns-test een veth-paar dat `gre1` heet en `TUN_CREATE=0`. Dan test je de NAT- en forward-regels wel, maar niet de GRE-encapsulatie zelf.
+If the kernel has no GRE module (as in some containers), the netns test uses a veth pair named `gre1` and `TUN_CREATE=0`. That does test the NAT and forward rules, but not the GRE encapsulation itself.

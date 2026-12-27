@@ -1,194 +1,195 @@
 # udm-bandfix Audit Report
-> Datum: 2026-06-16 15:36
+> Date: 2026-06-16 15:36
 > Model: gemma4:31b-cloud
-> Geen Claude tokens gebruikt.
+> No Claude tokens used.
+> Translated from Dutch.
 
 ---
 ## Security Audit
 
-Als security auditor heb ik de scripts geanalyseerd. Over het algemeen is dit script zeer zorgvuldig geschreven voor een Bash-implementatie; er is veel aandacht besteed aan inputvalidatie en het voorkomen van klassieke shell-injecties.
+As a security auditor I analysed the scripts. Overall, this script is written very carefully for a Bash implementation; a lot of attention went into input validation and preventing classic shell injections.
 
-Toch zijn er enkele kwetsbaarheden, voornamelijk gerelateerd aan het feit dat het script als `root` draait en interacteert met externe data.
+There are still a few vulnerabilities, mainly related to the fact that the script runs as `root` and interacts with external data.
 
-### 1. KRITIEK: Onveilige `sed` in-place edit (Command Injection)
-In `band-fix.sh` wordt de ICCID in de config bijgewerkt met `sed -i "s/^ICCID_CACHE=.*/ICCID_CACHE=\"$ICCID\"/" "$CONFIG"`.
-Hoewel de `$ICCID` variabele vooraf wordt gevalideerd met een regex (`^[0-9]{18,20}$`), is dit een gevaarlijk patroon. Mocht de validatie-logica ooit worden versoepeld of omzeild (bijv. door een fout in een update), dan kan een aanvaller via de MongoDB-database volledige root-access krijgen op de Cloud Gateway door shell-metacharacters in de ICCID te plaatsen.
-*   **Fix:** Gebruik een tijdelijk bestand of een tool als `jq` (indien config JSON was). Beter nog: gebruik een delimiter die niet in de data voorkomt, of schrijf het bestand volledig opnieuw via een heredoc.
+### 1. CRITICAL: Unsafe `sed` in-place edit (Command Injection)
+In `band-fix.sh`, the ICCID in the config is updated with `sed -i "s/^ICCID_CACHE=.*/ICCID_CACHE=\"$ICCID\"/" "$CONFIG"`.
+Although the `$ICCID` variable is validated beforehand with a regex (`^[0-9]{18,20}$`), this is a dangerous pattern. If the validation logic is ever relaxed or bypassed (e.g. by a mistake in an update), an attacker could gain full root access to the Cloud Gateway through the MongoDB database by putting shell metacharacters in the ICCID.
+*   **Fix:** Use a temporary file or a tool like `jq` (if the config were JSON). Better still: use a delimiter that does not occur in the data, or rewrite the whole file through a heredoc.
 
-### 2. HOOG: Potentiële Race Condition / Symlink Attack in `/data`
-Het script maakt gebruik van `$TMP_DIR` en vaste bestandsnamen in `/data/udm-bandfix`. Omdat het script als root draait, kan een lokale gebruiker met beperkte rechten (indien aanwezig op de UDM) proberen een symlink te plaatsen van `/data/udm-bandfix/tmp/known_hosts.tmp` naar bijvoorbeeld `/etc/shadow`. Wanneer het script `mv` of `printf` uitvoert, overschrijft root onbedoeld systeemfiles.
-*   **Fix:** Gebruik `mktemp` voor **alle** tijdelijke bestanden (zoals al gedeeltelijk gedaan in `install.sh`) in plaats van voorspelbare namen zoals `known_hosts.tmp`.
+### 2. HIGH: Potential Race Condition / Symlink Attack in `/data`
+The script uses `$TMP_DIR` and fixed file names in `/data/udm-bandfix`. Because the script runs as root, a local user with limited rights (if present on the UDM) can try to place a symlink from `/data/udm-bandfix/tmp/known_hosts.tmp` to, for example, `/etc/shadow`. When the script runs `mv` or `printf`, root unintentionally overwrites system files.
+*   **Fix:** Use `mktemp` for **all** temporary files (as already partly done in `install.sh`) instead of predictable names like `known_hosts.tmp`.
 
 ### 3. MEDIUM: Insecure `mongo --eval` (Injection risk)
-De queries worden uitgevoerd als: `mongo --eval "print(db.device.findOne({model:'UMBBE630'}).ip)"`.
-Hoewel de input hier statisch is (`'UMBBE630'`), is het gebruik van `--eval` met dubbele quotes in Bash riskant. Als de query ooit variabelen zou bevatten, is dit een direct injectiepunt voor JavaScript-executie in de MongoDB shell.
-*   **Fix:** Gebruik een script-bestand voor de MongoDB query of gebruik de `--eval` optie met enkelvoudige quotes `'` om shell-expansie te voorkomen.
+The queries are run as: `mongo --eval "print(db.device.findOne({model:'UMBBE630'}).ip)"`.
+Although the input is static here (`'UMBBE630'`), using `--eval` with double quotes in Bash is risky. If the query ever contained variables, this would be a direct injection point for JavaScript execution in the MongoDB shell.
+*   **Fix:** Use a script file for the MongoDB query, or use the `--eval` option with single quotes `'` to prevent shell expansion.
 
 ### 4. MEDIUM: SSH Host Key Trust-on-First-Use (TOFU)
-In `install.sh` en `band-fix.sh` wordt `ssh-keyscan` gebruikt om de host key op te halen en direct in `known_hosts` te zetten. Dit is een vorm van "blind trust". Een Man-in-the-Middle (MitM) tijdens de eerste scan kan een kwaadaardige key injecteren, waarna alle volgende communicatie versleuteld is met de key van de aanvaller.
-*   **Fix:** Dit is lastig in automatisering, maar de juiste methode is het handmatig verifiëren van de fingerprint of het pushen van de publieke key van het modem via een veilige Out-of-Band methode.
+In `install.sh` and `band-fix.sh`, `ssh-keyscan` is used to fetch the host key and put it straight into `known_hosts`. This is a form of "blind trust". A Man-in-the-Middle (MitM) during the first scan can inject a malicious key, after which all further communication is encrypted with the attacker's key.
+*   **Fix:** This is difficult in automation, but the right method is to verify the fingerprint manually or to push the modem's public key through a secure out-of-band method.
 
 ### 5. MEDIUM: Log Injection
-De functie `strip_nonprintable` verwijdert niet-printbare tekens, maar staat nieuwe regels (`\n`) en carriage returns (`\r`) mogelijk toe (afhankelijk van de locale `[:print:]` definitie). Een aanvaller die controle heeft over de ICCID of IP in MongoDB kan "fake" log-entries genereren om auditors te misleiden.
-*   **Fix:** Gebruik `tr -d '\r\n'` expliciet in de `log()` functie om te garanderen dat één log-aanroep altijd exact één regel in het bestand produceert.
+The `strip_nonprintable` function removes non-printable characters, but may allow newlines (`\n`) and carriage returns (`\r`) (depending on the locale's `[:print:]` definition). An attacker who controls the ICCID or IP in MongoDB can generate "fake" log entries to mislead auditors.
+*   **Fix:** Use `tr -d '\r\n'` explicitly in the `log()` function to guarantee that one log call always produces exactly one line in the file.
 
-### 6. LAAG: SSH Password in Geheugen (Sleutels)
-Hoewel `sshpass -f "$_PASS_FILE"` wordt gebruikt om het wachtwoord uit de proceslijst (`ps aux`) te houden, blijft het wachtwoord in plaintext op de schijf staan in een temp-file gedurende enkele milliseconden. In een zeer strikte omgeving is dit een risico.
-*   **Fix:** Gebruik een named pipe (FIFO) of voer het wachtwoord direct via stdin naar `sshpass` als dat mogelijk is zonder bestand.
+### 6. LOW: SSH Password in Memory (Keys)
+Although `sshpass -f "$_PASS_FILE"` is used to keep the password out of the process list (`ps aux`), the password stays on disk in plaintext in a temp file for a few milliseconds. In a very strict environment this is a risk.
+*   **Fix:** Use a named pipe (FIFO), or pass the password to `sshpass` directly through stdin if that is possible without a file.
 
-### 7. LAAG: Overmatige Privileges
-Het script draait volledig als `root`. Voor het uitvoeren van SSH-commando's en het schrijven naar `/data` is root-privilege niet strikt noodzakelijk voor het gehele proces.
-*   **Fix:** Creëer een specifieke service-user `udm-bandfix` die eigenaar is van `/data/udm-bandfix` en voer het script onder deze gebruiker uit via cron.
+### 7. LOW: Excessive Privileges
+The script runs entirely as `root`. Root privilege is not strictly necessary for the whole process of running SSH commands and writing to `/data`.
+*   **Fix:** Create a dedicated service user `udm-bandfix` that owns `/data/udm-bandfix`, and run the script as this user through cron.
 
-### Samenvatting van de Security Posture
-| Risico | Score | Impact | Waarschijnlijkheid |
+### Summary of the Security Posture
+| Risk | Score | Impact | Likelihood |
 | :--- | :--- | :--- | :--- |
-| `sed` Injection | **Kritiek** | Full Root Compromise | Laag (door validatie) |
-| Symlink Attack | **Hoog** | Systeemcorruptie/PrivEsc | Medium |
-| MitM SSH Scan | **Medium** | Data Interceptie | Medium |
-| Log Injection | **Laag** | Audit Log Manipulatie | Medium |
+| `sed` Injection | **Critical** | Full Root Compromise | Low (due to validation) |
+| Symlink Attack | **High** | System corruption/PrivEsc | Medium |
+| MitM SSH Scan | **Medium** | Data Interception | Medium |
+| Log Injection | **Low** | Audit Log Manipulation | Medium |
 
-**Eindoordeel:** De auteur heeft duidelijk verstand van security (gebruik van `set -euo pipefail`, `StrictHostKeyChecking=yes`, en regex validatie). De meest urgente actie is het vervangen van de `sed -i` bewerking door een veiligere methode om "defense in depth" te garanderen.
+**Final verdict:** The author clearly knows about security (use of `set -euo pipefail`, `StrictHostKeyChecking=yes`, and regex validation). The most urgent action is replacing the `sed -i` edit with a safer method to guarantee "defense in depth".
 
 ---
 ## Code Audit
 
-Dit is een zeer solide implementatie. De auteur heeft duidelijk rekening gehouden met security (input validatie, SSH-hardening) en robuustheid (singleton lock, atomic updates).
+This is a very solid implementation. The author clearly took security (input validation, SSH hardening) and robustness (singleton lock, atomic updates) into account.
 
-Hier zijn de belangrijkste bevindingen voor een verdere professionalisering:
+These are the most important findings for further professionalisation:
 
-### 1. Portabiliteit: Bash-ism vs BusyBox/ash (HOOG)
-**Bevinding:** De scripts gebruiken `#!/bin/bash` en Bash-specifieke features zoals `[[` (impliciet via `grep` maar ook `source`), `set -euo pipefail`, en `<<<` (here-strings). Veel UniFi-omgevingen/Cloud Gateways gebruiken BusyBox `ash`. Als `/bin/bash` niet aanwezig is, falen de scripts direct.
-**Refactor:** 
-* Controleer of `bash` standaard aanwezig is op het doelplatform. Zo niet: gebruik `#!/bin/sh` en vervang `set -euo pipefail` door `set -eu`.
-* Vervang `while ... done <<< "$MISMATCHES"` door `echo "$MISMATCHES" | while read -r line; do ... done`.
+### 1. Portability: Bash-ism vs BusyBox/ash (HIGH)
+**Finding:** The scripts use `#!/bin/bash` and Bash-specific features such as `[[` (implicitly through `grep` but also `source`), `set -euo pipefail`, and `<<<` (here-strings). Many UniFi environments/Cloud Gateways use BusyBox `ash`. If `/bin/bash` is not present, the scripts fail immediately.
+**Refactor:**
+* Check whether `bash` is present by default on the target platform. If not: use `#!/bin/sh` and replace `set -euo pipefail` with `set -eu`.
+* Replace `while ... done <<< "$MISMATCHES"` with `echo "$MISMATCHES" | while read -r line; do ... done`.
 
-### 2. MongoDB Afhankelijkheid & Time-outs (MEDIUM)
-**Bevinding:** De `mongo` CLI-aanroep heeft geen timeout. Als de MongoDB-service hangt of traag reageert, blokkeert het script (en eventueel de cron-job) onbeperkt.
-**Refactor:** Gebruik de `timeout` utility:
+### 2. MongoDB Dependency & Timeouts (MEDIUM)
+**Finding:** The `mongo` CLI call has no timeout. If the MongoDB service hangs or responds slowly, the script (and possibly the cron job) blocks indefinitely.
+**Refactor:** Use the `timeout` utility:
 `U5G_IP=$(timeout 10s mongo --quiet ...)`
 
-### 3. Idempotentie: Config File Mutatie (MEDIUM)
-**Bevinding:** In `band-fix.sh` wordt de config file met `sed -i` aangepast om `ICCID_CACHE` bij te werken. Dit is riskant als het script crasht tijdens het schrijven, en het is ongebruikelijk voor een "runtime" script om zijn eigen configuratiebestand permanent te wijzigen.
-**Refactor:** Sla de `ICCID_CACHE` op in een apart bestand in `$DATA_DIR/cache_iccid` in plaats van de hoofdconfiguratie te muteren.
+### 3. Idempotence: Config File Mutation (MEDIUM)
+**Finding:** In `band-fix.sh`, the config file is modified with `sed -i` to update `ICCID_CACHE`. This is risky if the script crashes while writing, and it is unusual for a "runtime" script to permanently change its own configuration file.
+**Refactor:** Store `ICCID_CACHE` in a separate file in `$DATA_DIR/cache_iccid` instead of mutating the main configuration.
 
-### 4. Foutafhandeling: Python JSON parsing (MEDIUM)
-**Bevinding:** De Python-snippets gebruiken `sys.argv[1]` voor JSON-input. Bij zeer grote JSON-outputs (hoewel onwaarschijnlijk hier) kan dit leiden tot "Argument list too long". Bovendien is de foutafhandeling in de Python-blokken beperkt tot een `print` naar stderr.
-**Refactor:** Gebruik `sys.stdin.read()` in plaats van `sys.argv[1]` en stuur de JSON via een pipe (`| python3 ...`).
+### 4. Error Handling: Python JSON parsing (MEDIUM)
+**Finding:** The Python snippets use `sys.argv[1]` for JSON input. With very large JSON output (although unlikely here), this can lead to "Argument list too long". In addition, the error handling in the Python blocks is limited to a `print` to stderr.
+**Refactor:** Use `sys.stdin.read()` instead of `sys.argv[1]` and send the JSON through a pipe (`| python3 ...`).
 
-### 5. Hardcoded MongoDB Poort/Database (LAAG)
-**Bevinding:** `localhost:27117/ace` is overal hardcoded. Hoewel dit standaard is voor UniFi, maakt het migratie of updates naar nieuwe versies lastiger.
-**Refactor:** Verplaats `MONGO_HOST="localhost:27117"` en `MONGO_DB="ace"` naar de `config` file.
+### 5. Hardcoded MongoDB Port/Database (LOW)
+**Finding:** `localhost:27117/ace` is hardcoded everywhere. Although this is standard for UniFi, it makes migration or updates to new versions harder.
+**Refactor:** Move `MONGO_HOST="localhost:27117"` and `MONGO_DB="ace"` to the `config` file.
 
-### 6. SSH Verbositeit & Logging (LAAG)
-**Bevinding:** SSH-fouten worden grotendeels onderdrukt via `2>/dev/null`. Bij een echt probleem (bijv. "Permission denied" vs "Connection timeout") is het logboek nu te summier ("SSH failed").
-**Refactor:** Redirect stderr naar een tijdelijk bestand of een variabele bij kritieke stappen, zodat `die` de exacte SSH-foutmelding kan loggen.
+### 6. SSH Verbosity & Logging (LOW)
+**Finding:** SSH errors are largely suppressed through `2>/dev/null`. With a real problem (e.g. "Permission denied" vs "Connection timeout"), the log is now too brief ("SSH failed").
+**Refactor:** Redirect stderr to a temporary file or a variable at critical steps, so `die` can log the exact SSH error message.
 
-### 7. Installatie: `sshpass` Security (LAAG)
-**Bevinding:** Hoewel er een temp-file wordt gebruikt voor het wachtwoord (wat goed is), blijft `sshpass` een extern pakket dat in plaintext in het geheugen werkt.
-**Refactor:** Gezien de context van een Cloud Gateway is dit acceptabel, maar een melding in de log dat `sshpass` wordt gebruikt voor de initiële setup is wenselijk.
+### 7. Installation: `sshpass` Security (LOW)
+**Finding:** Although a temp file is used for the password (which is good), `sshpass` remains an external package that works with plaintext in memory.
+**Refactor:** Given the context of a Cloud Gateway this is acceptable, but a log message saying that `sshpass` is used for the initial setup is desirable.
 
-### 8. On-boot race condition (LAAG)
-**Bevinding:** De cron `@reboot` start `on-boot.sh`. Er is een kans dat het netwerk of de MongoDB-service nog niet volledig geïnitialiseerd is wanneer het script start.
-**Refactor:** Zorg dat `on-boot.sh` een retry-loop heeft met een exponentiële back-off voordat het de eerste keer `band-fix.sh` aanroept.
+### 8. On-boot race condition (LOW)
+**Finding:** The `@reboot` cron starts `on-boot.sh`. There is a chance that the network or the MongoDB service is not fully initialised yet when the script starts.
+**Refactor:** Make sure `on-boot.sh` has a retry loop with exponential back-off before it calls `band-fix.sh` for the first time.
 
 ---
 
-**Eindoordeel:** De code is van zeer hoge kwaliteit. De meest kritieke actie is het verifiëren van de shell-omgeving (`bash` vs `ash`). Indien `bash` gegarandeerd aanwezig is, zijn de overige punten voornamelijk "polishing".
+**Final verdict:** The code is of very high quality. The most critical action is verifying the shell environment (`bash` vs `ash`). If `bash` is guaranteed to be present, the other points are mainly "polishing".
 
 ---
 ## QA / Edge Cases
 
-Als QA Engineer heb ik de scripts geanalyseerd. De scripts zijn zeer robuust geschreven (met `set -euo pipefail`, input validatie en singleton locks), maar er zijn enkele kritieke zwakheden in de interactie tussen de Cloud Gateway (CGW) en het modem.
+As a QA engineer I analysed the scripts. The scripts are written very robustly (with `set -euo pipefail`, input validation and singleton locks), but there are some critical weaknesses in the interaction between the Cloud Gateway (CGW) and the modem.
 
-Hier is de analyse van de edge cases:
+Here is the analysis of the edge cases:
 
 ---
 
-### 1. Reboot van de modem halverwege een fix
-*   **Wat gebeurt er:** De SSH-connectie wordt abrupt verbroken. Omdat `set -e` is actief, zal het script direct `die` aanroepen zodra de SSH-sessie faalt tijdens het sturen van de payload of het verifiëren.
-*   **Afgehandeld?** Gedeeltelijk. De `LOCK_DIR` wordt via `trap` netjes opgeruimd, maar de modem kan in een inconsistente state achterblijven (hoewel onwaarschijnlijk bij een reboot).
-*   **Ernst:** **MEDIUM**. De fix mislukt deze keer, maar de volgende cronjob (over een uur) herstelt dit.
-*   **Fix:** Voeg een retry-mechanisme toe rondom de `ssh` calls in `band-fix.sh` of accepteer dat de hourly cron dit oplost.
+### 1. Modem reboot halfway through a fix
+*   **What happens:** The SSH connection is dropped abruptly. Because `set -e` is active, the script immediately calls `die` as soon as the SSH session fails while sending the payload or verifying.
+*   **Handled?** Partly. The `LOCK_DIR` is cleaned up neatly through `trap`, but the modem may be left in an inconsistent state (although unlikely with a reboot).
+*   **Severity:** **MEDIUM**. The fix fails this time, but the next cron job (an hour later) repairs it.
+*   **Fix:** Add a retry mechanism around the `ssh` calls in `band-fix.sh`, or accept that the hourly cron solves this.
 
 ### 2. Modem firmware change (get-radio-pref format)
-*   **Wat gebeurt er:** De Python-parser in `check_compliance` verwacht specifieke JSON-keys (`lte_band`, etc.). Als de firmware de output verandert naar bijv. `lte_bands` (meervoud) of een andere structuur, gooit Python een `KeyError`.
-*   **Afgehandeld?** Ja. De `try...except` blok in de Python-sectie vangt dit op en logt de raw input naar `stderr`, waarna het script via `sys.exit(1)` stopt.
-*   **Ernst:** **MEDIUM**. De fix stopt met werken totdat het script wordt geüpdatet.
-*   **Fix:** Implementeer "soft-fail" logging waarbij het script melding maakt van een "Firmware Version Mismatch" in plaats van een generieke Parse Error.
+*   **What happens:** The Python parser in `check_compliance` expects specific JSON keys (`lte_band`, etc.). If the firmware changes the output to, for example, `lte_bands` (plural) or a different structure, Python throws a `KeyError`.
+*   **Handled?** Yes. The `try...except` block in the Python section catches this and logs the raw input to `stderr`, after which the script stops through `sys.exit(1)`.
+*   **Severity:** **MEDIUM**. The fix stops working until the script is updated.
+*   **Fix:** Implement "soft-fail" logging where the script reports a "Firmware Version Mismatch" instead of a generic Parse Error.
 
-### 3. ICCID verandert (SIM-swap)
-*   **Wat gebeurt er:** Het script haalt de ICCID live op via `get-sim-state`. Als deze verschilt van de `ICCID_CACHE`, update het script de config file en gebruikt de nieuwe ICCID voor de band-fix.
-*   **Afgehandeld?** **Ja, uitstekend.** Dit is een sterk punt in het ontwerp.
-*   **Ernst:** **LAAG**.
-*   **Fix:** Geen actie nodig.
+### 3. ICCID changes (SIM swap)
+*   **What happens:** The script fetches the ICCID live through `get-sim-state`. If it differs from `ICCID_CACHE`, the script updates the config file and uses the new ICCID for the band fix.
+*   **Handled?** **Yes, excellently.** This is a strong point of the design.
+*   **Severity:** **LOW**.
+*   **Fix:** No action needed.
 
-### 4. MongoDB tijdelijk down
-*   **Wat gebeurt er:** De call `mongo --quiet ...` faalt. Omdat het script `set -e` gebruikt en de output wordt gecontroleerd op `null` of leeg, zal het script direct `die` aanroepen.
-*   **Afgehandeld?** Ja, het script stopt veilig.
-*   **Ernst:** **MEDIUM**. De band-fix draait niet.
-*   **Fix:** Sla het laatst bekende IP adres op in `$LAST_IP_FILE` en gebruik dit als fallback als MongoDB onbereikbaar is, in plaats van direct te `die`.
+### 4. MongoDB temporarily down
+*   **What happens:** The `mongo --quiet ...` call fails. Because the script uses `set -e` and the output is checked for `null` or empty, the script immediately calls `die`.
+*   **Handled?** Yes, the script stops safely.
+*   **Severity:** **MEDIUM**. The band fix does not run.
+*   **Fix:** Store the last known IP address in `$LAST_IP_FILE` and use it as a fallback when MongoDB is unreachable, instead of calling `die` straight away.
 
-### 5. Crontab verdwijnt na firmware-update CGW
-*   **Wat gebeurt er:** UniFi updates overschrijven vaak `/etc/cron.d/`. De hourly job verdwijnt.
-*   **Afgehandeld?** Gedeeltelijk. De `install.sh` installeert een `@reboot` job. Als `/etc/cron.d/` volledig wordt gewist, is alles weg. Als alleen de hourly job gaat, blijft de `@reboot` job (indien deze in een ander bestand staat of overleeft) mogelijk actief.
-*   **Ernst:** **HOOG**. De band-fix stopt permanent zonder dat de gebruiker het merkt.
-*   **Fix:** De `on-boot.sh` zou een check moeten bevatten: *"Bestaat de hourly cronjob nog? Zo nee, voeg hem opnieuw toe aan /etc/cron.d/udm-bandfix"*.
+### 5. Crontab disappears after a CGW firmware update
+*   **What happens:** UniFi updates often overwrite `/etc/cron.d/`. The hourly job disappears.
+*   **Handled?** Partly. `install.sh` installs a `@reboot` job. If `/etc/cron.d/` is wiped completely, everything is gone. If only the hourly job goes, the `@reboot` job may stay active (if it is in another file or survives).
+*   **Severity:** **HIGH**. The band fix stops permanently without the user noticing.
+*   **Fix:** `on-boot.sh` should contain a check: *"Does the hourly cron job still exist? If not, add it to /etc/cron.d/udm-bandfix again"*.
 
-### 6. SSH key op modem verdwijnt (firmware wipe)
-*   **Wat gebeurt er:** `ssh $SSH_OPTS ... "exit 0"` faalt. Het script logt een WARNING en doet een `exit 0`.
-*   **Afgehandeld?** Ja, het script crasht niet en blokkeert de lock niet.
-*   **Ernst:** **MEDIUM**. De fix werkt niet meer. De gebruiker moet `install.sh` handmatig opnieuw draaien.
-*   **Fix:** Automatiseer het herstel. Als SSH faalt, probeer dan (via een beveiligde methode) de public key opnieuw te pushen met `sshpass` (hiervoor moet het wachtwoord in de config staan, wat een veiligheidsrisico is).
+### 6. SSH key on the modem disappears (firmware wipe)
+*   **What happens:** `ssh $SSH_OPTS ... "exit 0"` fails. The script logs a WARNING and does an `exit 0`.
+*   **Handled?** Yes, the script does not crash and does not block the lock.
+*   **Severity:** **MEDIUM**. The fix no longer works. The user has to run `install.sh` again manually.
+*   **Fix:** Automate the recovery. If SSH fails, try to push the public key again (through a secure method) with `sshpass` (this requires the password to be in the config, which is a security risk).
 
-### 7. /data/ volume vol (logs)
-*   **Wat gebeurt er:** `rotate_log` beperkt de log tot 512KB. Echter, als de disk *volledig* vol is, faalt `mkdir -p "$TMP_DIR"` of het schrijven van de `.lock`.
-*   **Afgehandeld?** De log-rotatie voorkomt dat het script *zelf* de disk vult. Maar als andere processen de disk vullen, faalt het script.
-*   **Ernst:** **LAAG**.
-*   **Fix:** Gebruik `mktemp` in `/tmp` (ramdisk) voor tijdelijke JSON-bestanden in plaats van `/data/udm-bandfix/tmp` om write-failures op de flash-storage te verminderen.
+### 7. /data/ volume full (logs)
+*   **What happens:** `rotate_log` limits the log to 512KB. However, if the disk is *completely* full, `mkdir -p "$TMP_DIR"` or writing the `.lock` fails.
+*   **Handled?** The log rotation prevents the script *itself* from filling the disk. But if other processes fill the disk, the script fails.
+*   **Severity:** **LOW**.
+*   **Fix:** Use `mktemp` in `/tmp` (ramdisk) for temporary JSON files instead of `/data/udm-bandfix/tmp` to reduce write failures on the flash storage.
 
-### 8. Concurrency (twee cronjobs tegelijk)
-*   **Wat gebeurt er:** De tweede instantie probeert `mkdir "$LOCK_DIR"` uit te voeren. Dit faalt omdat de map al bestaat.
-*   **Afgehandeld?** **Ja, perfect.** De `mkdir` actie is atomair in Linux.
-*   **Ernst:** **LAAG**.
-*   **Fix:** Geen actie nodig.
+### 8. Concurrency (two cron jobs at once)
+*   **What happens:** The second instance tries to run `mkdir "$LOCK_DIR"`. This fails because the directory already exists.
+*   **Handled?** **Yes, perfectly.** The `mkdir` action is atomic in Linux.
+*   **Severity:** **LOW**.
+*   **Fix:** No action needed.
 
-### 9. sshpass niet beschikbaar op CGW
-*   **Wat gebeurt er:** Alleen relevant tijdens `install.sh`. Het script probeert `apt-get install -y sshpass`. Als dit faalt (bijv. geen internet), geeft het script een `die`.
-*   **Afgehandeld?** Ja.
-*   **Ernst:** **LAAG** (gebeurt alleen bij installatie).
-*   **Fix:** Geen actie nodig.
+### 9. sshpass not available on the CGW
+*   **What happens:** Only relevant during `install.sh`. The script tries `apt-get install -y sshpass`. If this fails (e.g. no internet), the script calls `die`.
+*   **Handled?** Yes.
+*   **Severity:** **LOW** (only happens during installation).
+*   **Fix:** No action needed.
 
-### 10. MongoDB query geeft 'null' (device niet adopted)
-*   **Wat gebeurt er:** `U5G_IP` wordt `"null"`. De check `[ "$U5G_IP" = "null" ]` triggert en het script voert `die` uit.
-*   **Afgehandeld?** Ja.
-*   **Ernst:** **MEDIUM**. Het script stopt.
-*   **Fix:** Geen actie nodig, aangezien het modem zonder adoptie sowieso niet beheersbaar is via de CGW.
-
----
-
-### Samenvattend Advies voor de Ontwikkelaar:
-De grootste risico's zijn **firmware updates van de CGW (cron loss)** en **MongoDB downtime**.
-
-**Prioriteit 1:** Update `on-boot.sh` zodat deze de `/etc/cron.d/udm-bandfix` file herstelt als deze ontbreekt.
-**Prioriteit 2:** Implementeer een IP-fallback in `band-fix.sh` zodat hij niet afhankelijk is van MongoDB bij elke run (gebruik `$LAST_IP_FILE`).
-**Prioriteit 3:** Verplaats `$TMP_DIR` naar `/tmp` om slijtage van de flash-storage te beperken en crashes bij een volle `/data` partitie te voorkomen.
+### 10. MongoDB query returns 'null' (device not adopted)
+*   **What happens:** `U5G_IP` becomes `"null"`. The check `[ "$U5G_IP" = "null" ]` triggers and the script runs `die`.
+*   **Handled?** Yes.
+*   **Severity:** **MEDIUM**. The script stops.
+*   **Fix:** No action needed, since the modem cannot be managed through the CGW without adoption anyway.
 
 ---
-## Samenvatting
 
-Hier is de beknopte samenvatting van het audit rapport voor **udm-bandfix**:
+### Summarised Advice for the Developer:
+The biggest risks are **firmware updates of the CGW (cron loss)** and **MongoDB downtime**.
 
-### Samenvatting
-Het script is van hoge kwaliteit, robuust geschreven en vertoont veel aandacht voor inputvalidatie en foutafhandeling. De algemene security-posture is goed, maar er zijn risico's aanwezig doordat het script als `root` draait en afhankelijk is van externe data en MongoDB. De belangrijkste verbeterpunten liggen bij "defense in depth" (voorkomen van privilege escalation), portabiliteit (Bash vs. Ash) en persistentie na firmware-updates.
+**Priority 1:** Update `on-boot.sh` so it restores the `/etc/cron.d/udm-bandfix` file when it is missing.
+**Priority 2:** Implement an IP fallback in `band-fix.sh` so it does not depend on MongoDB on every run (use `$LAST_IP_FILE`).
+**Priority 3:** Move `$TMP_DIR` to `/tmp` to limit wear of the flash storage and prevent crashes when the `/data` partition is full.
 
-**Totaal bevindingen per ernst:**
-*   **Kritiek:** 1 (Command Injection via `sed`)
-*   **Hoog:** 2 (Symlink attack, Bash-portabiliteit)
+---
+## Summary
+
+Here is the concise summary of the audit report for **udm-bandfix**:
+
+### Summary
+The script is of high quality, robustly written and shows a lot of attention to input validation and error handling. The overall security posture is good, but there are risks because the script runs as `root` and depends on external data and MongoDB. The main points for improvement are "defense in depth" (preventing privilege escalation), portability (Bash vs. Ash) and persistence after firmware updates.
+
+**Total findings per severity:**
+*   **Critical:** 1 (Command Injection through `sed`)
+*   **High:** 2 (Symlink attack, Bash portability)
 *   **Medium:** 7 (MongoDB injection, MitM SSH, Log injection, timeouts, etc.)
-*   **Laag:** 6 (SSH-wachtwoorden in geheugen, overmatige privileges, etc.)
+*   **Low:** 6 (SSH passwords in memory, excessive privileges, etc.)
 
-### Top 3 kritieke acties voor de auteur:
-1.  **Beveilig de config-update:** Vervang de onveilige `sed -i` bewerking door een veiligere methode (zoals een tijdelijk bestand of heredoc) om volledige root-compromis via command injection te voorkomen.
-2.  **Garandeer persistentie:** Update `on-boot.sh` om de hourly cronjob in `/etc/cron.d/udm-bandfix` automatisch te herstellen als deze na een firmware-update van de Cloud Gateway is verdwenen.
-3.  **Verifieer Shell-omgeving:** Controleer of `/bin/bash` gegarandeerd aanwezig is op het doelplatform; zo niet, refactor het script naar `#!/bin/sh` (BusyBox/ash) om directe crashes te voorkomen.
+### Top 3 critical actions for the author:
+1.  **Secure the config update:** Replace the unsafe `sed -i` edit with a safer method (such as a temporary file or heredoc) to prevent full root compromise through command injection.
+2.  **Guarantee persistence:** Update `on-boot.sh` to automatically restore the hourly cron job in `/etc/cron.d/udm-bandfix` when it has disappeared after a firmware update of the Cloud Gateway.
+3.  **Verify the shell environment:** Check whether `/bin/bash` is guaranteed to be present on the target platform; if not, refactor the script to `#!/bin/sh` (BusyBox/ash) to prevent immediate crashes.
