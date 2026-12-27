@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.6.2"
+VERSION="1.6.3"
 DATA_DIR="/data/u5gmax-bandfix"
 CONFIG="$DATA_DIR/config"
 SSH_KEY="$DATA_DIR/id_ed25519"
@@ -908,43 +908,61 @@ action_schedule_reboot() {
 }
 
 action_update() {
-    local BASE="https://raw.githubusercontent.com/royrijpma/u5gmax-bandfix/main"
-    local ok=0 fail=0
+    local _repo="royrijpma/u5gmax-bandfix" _sha="" _st _f _new
+    local _files="u5gmax-db.sh band-fix.sh on-boot.sh uninstall.sh reboot-modem.sh u5gmax-bandfix.sh"
 
-    printf "\n${Y}Updating all u5gmax-bandfix scripts from GitHub...${NC}\n\n"
-
+    printf "\n${Y}Looking for the latest version...${NC}\n"
     if ! command -v curl >/dev/null 2>&1; then
         printf "${R}curl not available.${NC}\n"; pause; return
     fi
 
-    _update_file() {
-        local url="$1" dest="$2" mode="$3"
-        if curl -sSL "$url" -o "$dest.new" && mv "$dest.new" "$dest" && chmod "$mode" "$dest"; then
-            printf "  ${G}✓${NC} %s\n" "$dest"
-            ok=$((ok+1))
-        else
-            rm -f "$dest.new"
-            printf "  ${R}✗${NC} %s\n" "$dest"
-            fail=$((fail+1))
+    # Download by commit, not by branch name: GitHub caches branch files for 5 minutes, per file, so right after a
+    # release "main" can give the old version or a mix of old and new files.
+    _sha=$(curl -fsSL --max-time 20 -H 'Accept: application/vnd.github.sha' \
+        "https://api.github.com/repos/$_repo/commits/main" 2>/dev/null) || _sha=""
+    printf '%s' "$_sha" | grep -qE '^[0-9a-f]{40}$' || _sha="main"
+
+    # All or nothing: install only when every file arrived and is a complete script
+    _st="$DATA_DIR/.update"
+    rm -rf "$_st"; mkdir -p "$_st"
+    for _f in $_files; do
+        if ! curl -fsSL --retry 2 --max-time 60 "https://raw.githubusercontent.com/$_repo/$_sha/$_f" -o "$_st/$_f" 2>/dev/null \
+            || ! head -n 1 "$_st/$_f" | grep -q '^#!/bin/bash' || ! bash -n "$_st/$_f" 2>/dev/null; then
+            rm -rf "$_st"
+            printf "${R}✗ Update failed: could not download %s. Nothing was changed, version %s keeps working.${NC}\n" "$_f" "$VERSION"
+            printf "  Check the internet connection and try again.\n"
+            pause; return
         fi
-    }
+    done
+    _new=$(sed -n 's/^VERSION="\([0-9.]*\)"$/\1/p' "$_st/u5gmax-bandfix.sh" | head -n 1)
 
-    _update_file "$BASE/u5gmax-db.sh"       "$DATA_DIR/u5gmax-db.sh"             "644"
-    _update_file "$BASE/band-fix.sh"        "$DATA_DIR/band-fix.sh"              "+x"
-    _update_file "$BASE/on-boot.sh"         "$DATA_DIR/on-boot.sh"               "+x"
-    _update_file "$BASE/uninstall.sh"       "$DATA_DIR/uninstall.sh"             "+x"
-    _update_file "$BASE/reboot-modem.sh"    "$DATA_DIR/reboot-modem.sh"          "+x"
-    _update_file "$BASE/u5gmax-bandfix.sh"  "$DATA_DIR/u5gmax-bandfix.sh"        "+x"
-    _update_file "$BASE/u5gmax-bandfix.sh"  "/usr/local/sbin/u5gmax-bandfix"     "+x"
+    cp "$_st/u5gmax-bandfix.sh" /usr/local/sbin/u5gmax-bandfix.new
+    chmod +x /usr/local/sbin/u5gmax-bandfix.new
+    for _f in $_files; do chmod +x "$_st/$_f"; mv "$_st/$_f" "$DATA_DIR/$_f"; done
+    mv /usr/local/sbin/u5gmax-bandfix.new /usr/local/sbin/u5gmax-bandfix
+    rm -rf "$_st"
 
-    printf "\n"
-    if [ "$fail" -eq 0 ]; then
-        printf "${G}✓ All scripts updated.${NC}\n"
-        exit 0
-    else
-        printf "${Y}⚠ %d updated, %d failed.${NC}\n" "$ok" "$fail"
-        pause
+    if [ "$_new" = "$VERSION" ]; then
+        printf "${G}✓ You already have the latest version (%s).${NC}\n" "$VERSION"
+        pause; return
     fi
+    printf "${G}✓ Updated from %s to %s.${NC}\n" "$VERSION" "$_new"
+    # Continue in the new version; its first start checks the bands (see first_start_check)
+    if [ "${INTERACTIVE:-0}" = 1 ]; then exec /usr/local/sbin/u5gmax-bandfix; fi
+    exec /usr/local/sbin/u5gmax-bandfix check
+}
+
+# First menu start of a new version: check the bands right away, so an update needs no manual steps
+first_start_check() {
+    local _vf="$DATA_DIR/.version" _w=0
+    [ "$(cat "$_vf" 2>/dev/null)" = "$VERSION" ] && return 0
+    [ -f "$BAND_FIX" ] && [ -f "$CONFIG" ] || return 0
+    printf '%s\n' "$VERSION" > "$_vf"
+    printf "\n${Y}Version %s is installed. Checking the modem, this can take a minute...${NC}\n\n" "$VERSION"
+    # A check of the old version may still be running (band-fix.sh itself clears a lock older than 20 minutes)
+    while [ -n "$(find "$DATA_DIR/.lock" -maxdepth 0 -mmin -20 2>/dev/null)" ] && [ "$_w" -lt 90 ]; do sleep 3; _w=$((_w + 3)); done
+    bash "$BAND_FIX" || true
+    pause
 }
 
 action_dbinfo() {
@@ -997,6 +1015,8 @@ fi
 
 # Interactive menu — fetch fresh signal/band data once at startup (cached
 # for the rest of the session, see refresh_signal_summary comment above).
+INTERACTIVE=1
+first_start_check
 refresh_signal_summary
 while true; do
     maybe_refresh_signal

@@ -12,6 +12,11 @@ The modem is detected automatically by searching for any `UMBBE*` model in the c
 
 ## Changelog
 
+### v1.6.3 (2026-12-27)
+- **Updaten gaat nu in één keer goed.** Optie 6 haalde de bestanden op via de branchnaam. GitHub bewaart die tot vijf minuten in een cache, dus vlak na een nieuwe versie kreeg je de oude of een mix van oud en nieuw. Nu halen we alles op van één vaste commit, en installeren we pas als alle bestanden compleet zijn. Mislukt er iets, dan blijft je huidige versie staan.
+- **Na een update opent het menu vanzelf opnieuw en controleert het direct de banden.** Je hoeft niets meer zelf te starten.
+- **Een achtergebleven lock blokkeert de controle niet meer.** Viel de stroom uit tijdens een controle, dan dacht elke volgende controle dat er nog een liep. Een lock ouder dan 20 minuten ruimen we nu op.
+
 ### v1.6.2 (2026-12-27)
 - **PostgreSQL werkt nu zonder instellingen in te vullen.** De standaardwaarden zijn poort `5434`, database `unifi-network`, OS-gebruiker `postgres`, en de tabellen `config.device` en `config.setting`. Dit schema is uitgezocht door volkermauel in [pull request #6](https://github.com/royrijpma/u5gmax-bandfix/pull/6), op een UDM Pro Max met UniFi OS 6.0.17 en Network 10.6.109. Draait de Network-app in postgresql-modus, dan slaan we MongoDB over. Oudere versies met MongoDB blijven werken.
 - **Modemfirmware 8:** geeft `uiwwand-ctl` geen antwoord, dan sturen we dezelfde opdracht via `ubus`. Werkt inloggen met de SSH-sleutel na `ssh-copy-id` nog niet, dan zetten we hem ook in `/etc/dropbear/authorized_keys`. Ook dit komt uit pull request #6.

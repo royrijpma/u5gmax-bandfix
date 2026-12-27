@@ -265,6 +265,11 @@ chmod 700 "$TMP_DIR"
 
 # --- Singleton guard (atomic via mkdir) ---
 LOCK_DIR="$DATA_DIR/.lock"
+# A run takes minutes at most: an older lock was left behind by a power cut or kill, and would block every later run
+if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +20 2>/dev/null)" ]; then
+    log "Removing stale lock"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+fi
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     log "Another instance is running — exiting"
     exit 0
